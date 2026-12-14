@@ -46,6 +46,48 @@ def _detect_host_os_name() -> str:
     return "linux"
 
 
+def check_camoufox_status() -> Dict[str, Any]:
+    """檢查 Camoufox Python 套件與瀏覽器本體執行檔是否皆已就緒（絕不自動觸發下載）。"""
+    try:
+        import camoufox.pkgman as pkgman  # type: ignore[import-not-found]
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "package_installed": False,
+            "binary_ready": False,
+            "executable": None,
+            "reason": f"camoufox 套件未安裝：{exc}",
+        }
+
+    try:
+        sig = inspect.signature(pkgman.camoufox_path)
+        if "download_if_missing" in sig.parameters:
+            browser_dir = pkgman.camoufox_path(download_if_missing=False)
+        else:
+            browser_dir = Path(pkgman.INSTALL_DIR)
+            if not browser_dir.exists() or not any(browser_dir.iterdir()):
+                return {
+                    "package_installed": True,
+                    "binary_ready": False,
+                    "executable": None,
+                    "reason": "Camoufox 瀏覽器本體尚未下載（請執行 `python -m camoufox fetch`）",
+                }
+        exe = pkgman.launch_path(browser_dir)
+        exe_exists = bool(exe and Path(exe).exists())
+        return {
+            "package_installed": True,
+            "binary_ready": exe_exists,
+            "executable": str(exe) if exe_exists else None,
+            "reason": None if exe_exists else "Camoufox 執行檔不存在（請執行 `python -m camoufox fetch`）",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "package_installed": True,
+            "binary_ready": False,
+            "executable": None,
+            "reason": str(exc),
+        }
+
+
 def _import_camoufox_symbols() -> Tuple[Any, Any, Any]:
     try:
         from camoufox.addons import DefaultAddons  # type: ignore[import-not-found]
@@ -115,13 +157,22 @@ class CamoufoxEngineAdapter(BrowserEngineAdapter):
         return EngineBackend.CAMOUFOX
 
     async def start(self) -> None:
-        """驗證 camoufox 套件與核心可正確匯入，並確保 Windows 中文路徑相容。"""
+        """驗證 camoufox 套件與瀏覽器本體皆已就緒，並確保 Windows 中文路徑相容。"""
         if self._camoufox_cls is None:
             (
                 self._camoufox_cls,
                 self._default_addons,
                 self._launch_options_fn,
             ) = _import_camoufox_symbols()
+            status = check_camoufox_status()
+            if not status["binary_ready"]:
+                self._camoufox_cls = None
+                raise EngineUnavailableError(
+                    f"Camoufox 瀏覽器本體尚未下載或不可用：{status['reason']}（請執行 `python -m camoufox fetch`）",
+                    module="engines.camoufox_engine",
+                    stage="start",
+                    context={"camoufox_status": status},
+                )
         _ensure_fpgen_unicode_safe()
 
     async def create_ephemeral_handle(
@@ -176,6 +227,8 @@ class CamoufoxEngineAdapter(BrowserEngineAdapter):
             accepted_kwargs["user_data_dir"] = str(temp_dir)
             accepted_kwargs["service_workers"] = "allow"
             accepted_kwargs["accept_downloads"] = False
+            if self._engine_config.ignore_https_errors:
+                accepted_kwargs["ignore_https_errors"] = True
 
         cm = self._camoufox_cls(**accepted_kwargs)
         try:
@@ -189,6 +242,7 @@ class CamoufoxEngineAdapter(BrowserEngineAdapter):
                 ctx_kwargs: Dict[str, Any] = {
                     "service_workers": "block",
                     "accept_downloads": False,
+                    "ignore_https_errors": self._engine_config.ignore_https_errors,
                 }
                 context = await launched.new_context(**ctx_kwargs)
                 if not interceptor.is_noop:
@@ -276,6 +330,8 @@ class CamoufoxEngineAdapter(BrowserEngineAdapter):
         accepted_kwargs["user_data_dir"] = str(user_data_dir)
         accepted_kwargs["service_workers"] = "block" if is_strict else "allow"
         accepted_kwargs["accept_downloads"] = True
+        if self._engine_config.ignore_https_errors:
+            accepted_kwargs["ignore_https_errors"] = True
 
         cm = self._camoufox_cls(**accepted_kwargs)
         try:

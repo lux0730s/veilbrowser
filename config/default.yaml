@@ -6,6 +6,7 @@ engine:
   backend: "camoufox"
   fallback_to_standard: true
   headless: true
+  ignore_https_errors: false
   navigation_timeout_ms: 30000
   action_timeout_ms: 10000
 

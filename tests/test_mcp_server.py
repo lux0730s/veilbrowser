@@ -300,7 +300,10 @@ def test_mcp_stdio_subprocess_end_to_end() -> None:
             }
         )
         close_data = json.loads(r_close["result"]["content"][0]["text"])
+        assert close_data["found"] is True
         assert close_data["closed"] is True
+        assert close_data["cleanup_failed"] is False
+        assert close_data["context_close_failed"] is False
         assert close_data["active_remaining"] == 0
     finally:
         if proc.stdin:

@@ -88,6 +88,25 @@ class EphemeralSession:
         return self._handle.closed
 
     @property
+    def cleanup_failed(self) -> bool:
+        """暫存目錄是否因檔案鎖等原因刪除失敗。"""
+        return self._handle.cleanup_failed
+
+    @property
+    def context_close_failed(self) -> bool:
+        """瀏覽器上下文或背景行程關閉是否回報失敗。"""
+        return self._handle.context_close_failed
+
+    @property
+    def cleanup_ok(self) -> bool:
+        """會話是否已徹底關閉且暫存資源已全數清空。"""
+        return (
+            self._handle.closed
+            and not self._handle.cleanup_failed
+            and not self._handle.context_close_failed
+        )
+
+    @property
     def temp_dir(self) -> Any:
         """回傳此會話使用的獨立暫存目錄路徑（關閉後會被自動刪除；持久空間為 None）。"""
         return self._handle.temp_dir
@@ -302,9 +321,9 @@ class EphemeralSession:
             "session_storage_keys": storage.get("sessionStorageKeys", []),
         }
 
-    async def close(self) -> None:
-        """銷毀會話並徹底清除所有暫存痕跡（冪等）。"""
-        await self._handle.close()
+    async def close(self) -> bool:
+        """銷毀會話並徹底清除所有暫存痕跡（冪等）；回傳是否完整清理成功。"""
+        return await self._handle.close()
 
     async def load_html(self, html: str) -> None:
         """直接將離線 HTML 載入目前頁面（零外部連線）。"""

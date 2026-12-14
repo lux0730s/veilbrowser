@@ -167,6 +167,7 @@ class PlaywrightEngineAdapter(BrowserEngineAdapter):
             "block" if self._privacy_config.mode == PrivacyMode.STRICT else "allow"
         )
         ctx_kwargs["accept_downloads"] = False
+        ctx_kwargs["ignore_https_errors"] = self._engine_config.ignore_https_errors
         if proxy is not None:
             ctx_kwargs["proxy"] = proxy.to_playwright_proxy(
                 enforce_remote_dns=self._enforce_remote_dns
@@ -228,6 +229,7 @@ class PlaywrightEngineAdapter(BrowserEngineAdapter):
             "headless": self._engine_config.headless,
             "no_viewport": not self._engine_config.headless,
             "accept_downloads": True,
+            "ignore_https_errors": self._engine_config.ignore_https_errors,
             "locale": profile.locale,
             "timezone_id": profile.timezone_id,
             "service_workers": (

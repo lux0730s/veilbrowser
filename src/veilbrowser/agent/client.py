@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import logging
+import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncIterator, Optional
 
-from veilbrowser.config.models import VeilConfig
+from veilbrowser.config.models import EngineBackend, VeilConfig
+from veilbrowser.core.exceptions import EngineUnavailableError
 from veilbrowser.core.session import EphemeralSession
 from veilbrowser.engines.base import BrowserEngineAdapter
 from veilbrowser.engines.factory import create_and_start_engine
+from veilbrowser.engines.playwright_engine import PlaywrightEngineAdapter
 from veilbrowser.privacy.interceptor import PrivacyInterceptor, TrackerRuleMatcher
 from veilbrowser.privacy.profile import DeviceProfileGenerator
 from veilbrowser.profiles.manager import ProfileManager
 from veilbrowser.proxy.manager import ProxyManager
 from veilbrowser.semantic.actions import SemanticActionExecutor
 from veilbrowser.semantic.snapshotter import SemanticSnapshotter
+
+logger = logging.getLogger(__name__)
 
 logger = logging.getLogger(__name__)
 
@@ -103,12 +108,43 @@ class VeilBrowserClient:
             matcher=self._tracker_matcher,
         )
 
-        handle = await self._engine.create_ephemeral_handle(
-            session_id=session_id,
-            profile=profile,
-            proxy=proxy,
-            interceptor=interceptor,
-        )
+        try:
+            handle = await self._engine.create_ephemeral_handle(
+                session_id=session_id,
+                profile=profile,
+                proxy=proxy,
+                interceptor=interceptor,
+            )
+        except EngineUnavailableError as exc:
+            if (
+                self._engine.backend == EngineBackend.CAMOUFOX
+                and self._config.engine.fallback_to_standard
+                and self._owns_engine
+            ):
+                logger.warning(
+                    "Camoufox 建立會話失敗，依 fallback_to_standard=true 切換至標準 Firefox：%s",
+                    exc,
+                )
+                try:
+                    await self._engine.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+                fallback = PlaywrightEngineAdapter(
+                    engine_config=self._config.engine,
+                    privacy_config=self._config.privacy,
+                    backend=EngineBackend.FIREFOX,
+                    enforce_remote_dns=self._config.proxy.enforce_remote_dns,
+                )
+                await fallback.start()
+                self._engine = fallback
+                handle = await self._engine.create_ephemeral_handle(
+                    session_id=session_id,
+                    profile=profile,
+                    proxy=proxy,
+                    interceptor=interceptor,
+                )
+            else:
+                raise
         handle.exit_ip_info = exit_ip_info
         session = EphemeralSession(
             handle=handle,

@@ -13,7 +13,7 @@ import asyncio
 import json
 import logging
 import sys
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from veilbrowser.config.models import VeilConfig
 from veilbrowser.core.exceptions import VeilBrowserError
@@ -23,7 +23,7 @@ from veilbrowser.proxy.manager import ProxyManager
 logger = logging.getLogger(__name__)
 
 SERVER_NAME = "veilbrowser"
-SERVER_VERSION = "0.1.1"
+SERVER_VERSION = "0.1.2"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
@@ -200,12 +200,14 @@ class VeilMcpServer:
         *,
         max_sessions: int = 5,
         idle_timeout_sec: float = 300.0,
+        client_factory: Optional[Callable[[VeilConfig], Any]] = None,
     ) -> None:
         self._config = config
         self._pool = McpSessionPool(
             config,
             max_sessions=max_sessions,
             idle_timeout_sec=idle_timeout_sec,
+            client_factory=client_factory,
         )
 
     @property
@@ -401,13 +403,20 @@ class VeilMcpServer:
 
             if name == "veil_close_session":
                 sid = self._require_str(args, "session_id")
-                closed = await self._pool.close_session(sid)
+                res = await self._pool.close_session(sid)
+                payload = {
+                    "session_id": sid,
+                    "found": res.found,
+                    "closed": res.closed,
+                    "cleanup_failed": res.cleanup_failed,
+                    "context_close_failed": res.context_close_failed,
+                    "remaining_temp_dir": res.remaining_temp_dir,
+                    "active_remaining": self._pool.active_count,
+                }
                 return self._tool_text(
                     msg_id,
-                    json.dumps(
-                        {"session_id": sid, "closed": closed, "active_remaining": self._pool.active_count},
-                        ensure_ascii=False,
-                    ),
+                    json.dumps(payload, ensure_ascii=False),
+                    is_error=bool(res.found and not res.closed),
                 )
 
             if name == "veil_proxy_check":
@@ -444,13 +453,13 @@ class VeilMcpServer:
         }
 
     @staticmethod
-    def _tool_text(msg_id: Any, text: str) -> Dict[str, Any]:
+    def _tool_text(msg_id: Any, text: str, *, is_error: bool = False) -> Dict[str, Any]:
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
             "result": {
                 "content": [{"type": "text", "text": text}],
-                "isError": False,
+                "isError": is_error,
             },
         }
 

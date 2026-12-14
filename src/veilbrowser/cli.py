@@ -43,6 +43,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="開啟可見瀏覽器視窗以供人工觀察",
     )
+    parser.add_argument(
+        "--ignore-https-errors",
+        action="store_true",
+        help="忽略 HTTPS 憑證錯誤（僅限企業 MITM Proxy 或自簽 CA 測試環境使用）",
+    )
 
     sub = parser.add_subparsers(dest="command", required=False)
 
@@ -160,6 +165,8 @@ def _load_config(args: argparse.Namespace) -> VeilConfig:
         cfg.proxy.mode = ProxyMode(args.proxy_mode)
     if args.headed:
         cfg.engine.headless = False
+    if getattr(args, "ignore_https_errors", False):
+        cfg.engine.ignore_https_errors = True
     return cfg
 
 
@@ -436,11 +443,30 @@ async def _cmd_launch(
         if saved_path is not None:
             print(f"  詳細去敏反饋報告已存至：{saved_path.resolve()}")
         if profile_name:
-            print(f"  空間【{profile_name}】的書籤與登入狀態已保存於本機 AppData（不污染專案目錄）。")
-        else:
+            if session.context_close_failed:
+                print(
+                    f"  [警告] 空間【{profile_name}】瀏覽器視窗關閉時回報異常，請確認背景無殘留瀏覽器行程。"
+                )
+            else:
+                print(
+                    f"  空間【{profile_name}】的書籤與登入狀態已保存於本機 AppData（不污染專案目錄）。"
+                )
+        elif session.cleanup_ok:
             print("  所有 Cookie、儲存資料與暫存目錄已徹底清除，下次開啟將是全新訪客。")
+        else:
+            reasons: list[str] = []
+            if session.context_close_failed:
+                reasons.append("瀏覽器上下文關閉回報異常（背景可能仍有殘留行程）")
+            if session.cleanup_failed:
+                reasons.append(f"暫存目錄無法刪除（請手動檢查：{session.temp_dir}）")
+            print(f"  [警告] 資源未完全清除：{'；'.join(reasons) or '請檢查日誌'}。")
         print("----------------------------------------")
-    return 0
+    exit_ok = (
+        (not session.context_close_failed)
+        if profile_name
+        else session.cleanup_ok
+    )
+    return 0 if exit_ok else 1
 
 
 async def _cmd_observe(cfg: VeilConfig, url: str, as_json: bool) -> int:
@@ -487,19 +513,19 @@ async def _cmd_observe(cfg: VeilConfig, url: str, as_json: bool) -> int:
 
 
 def _cmd_doctor(cfg: VeilConfig, as_json: bool) -> int:
-    client = VeilBrowserClient(cfg)
-    camoufox_installed = False
-    try:
-        import camoufox  # type: ignore[import-not-found]  # noqa: F401
+    from veilbrowser.engines.camoufox_engine import check_camoufox_status
 
-        camoufox_installed = True
-    except ImportError:
-        camoufox_installed = False
+    client = VeilBrowserClient(cfg)
+    cfx = check_camoufox_status()
 
     report = {
         "configured_backend": cfg.engine.backend.value,
         "fallback_to_standard": cfg.engine.fallback_to_standard,
-        "camoufox_installed": camoufox_installed,
+        "ignore_https_errors": cfg.engine.ignore_https_errors,
+        "camoufox_installed": bool(cfx["package_installed"] and cfx["binary_ready"]),
+        "camoufox_package_installed": cfx["package_installed"],
+        "camoufox_binary_ready": cfx["binary_ready"],
+        "camoufox_reason": cfx["reason"],
         "proxy_mode": cfg.proxy.mode.value,
         "tracker_rules_loaded": client.tracker_rule_count,
         "bandwidth_saver": cfg.privacy.bandwidth_saver,

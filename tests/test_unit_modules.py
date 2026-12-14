@@ -676,3 +676,286 @@ def test_socksio_dependency_installed_for_httpx_socks() -> None:
     import socksio
 
     assert hasattr(socksio, "__version__")
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_handle_context_close_failure_retries_and_stays_fail_closed(
+    tmp_path: Path,
+) -> None:
+    from veilbrowser.engines.base import EphemeralHandle
+
+    temp_dir = tmp_path / "veil_ctx_fail"
+    temp_dir.mkdir()
+    attempts = 0
+
+    async def _flaky_close() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("browser process hung")
+
+    handle = EphemeralHandle(
+        session_id="ctx_fail_test",
+        backend_used=EngineBackend.FIREFOX,
+        page=object(),
+        context=object(),
+        profile=DeviceProfileGenerator(PrivacyConfig()).generate(),
+        proxy=None,
+        interceptor=PrivacyInterceptor(PrivacyConfig(), matcher=TrackerRuleMatcher([])),
+        temp_dir=temp_dir,
+        _close_callback=_flaky_close,
+    )
+
+    ok_first = await handle.close()
+    assert ok_first is False
+    assert handle.context_close_failed is True
+    assert handle.cleanup_failed is False
+    assert handle.closed is False
+    assert not temp_dir.exists()
+    assert attempts == 1
+
+    ok_second = await handle.close()
+    assert ok_second is True
+    assert handle.context_close_failed is False
+    assert handle.closed is True
+    assert attempts == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_close_session_propagates_cleanup_failure_and_allows_retry(
+    tmp_path: Path,
+) -> None:
+    import json
+    from veilbrowser.mcp.server import VeilMcpServer
+
+    locked_dir = tmp_path / "mcp_locked_dir"
+
+    class _RetryingFakeSession:
+        def __init__(self, sid: str) -> None:
+            self.session_id = sid
+            self.backend_used = "firefox"
+            self.profile = DeviceProfileGenerator(PrivacyConfig()).generate()
+            self.proxy = None
+            self.exit_ip_info = None
+            self.temp_dir = locked_dir
+            self.cleanup_failed = False
+            self.context_close_failed = False
+            self.closed = False
+            self._close_attempts = 0
+
+        @property
+        def cleanup_ok(self) -> bool:
+            return self.closed and not self.cleanup_failed and not self.context_close_failed
+
+        async def close(self) -> bool:
+            self._close_attempts += 1
+            if self._close_attempts == 1:
+                self.cleanup_failed = True
+                self.closed = False
+                return False
+            self.cleanup_failed = False
+            self.closed = True
+            return True
+
+    class _FakeSessionCM:
+        def __init__(self, sess: _RetryingFakeSession) -> None:
+            self._sess = sess
+
+        async def __aenter__(self) -> _RetryingFakeSession:
+            return self._sess
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            await self._sess.close()
+
+    class _FakeClient:
+        def __init__(self, cfg: VeilConfig) -> None:
+            self._cfg = cfg
+
+        async def start(self) -> None:
+            return None
+
+        def new_fresh_session(self) -> _FakeSessionCM:
+            return _FakeSessionCM(_RetryingFakeSession("sess_mcp_retry"))
+
+        async def close(self) -> None:
+            return None
+
+    server = VeilMcpServer(
+        VeilConfig(),
+        max_sessions=2,
+        client_factory=lambda cfg: _FakeClient(cfg),
+    )
+
+    resp_new = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "veil_new_session", "arguments": {}},
+        }
+    )
+    assert resp_new is not None and resp_new["result"]["isError"] is False
+    sid = json.loads(resp_new["result"]["content"][0]["text"])["session_id"]
+
+    resp_close_1 = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "veil_close_session", "arguments": {"session_id": sid}},
+        }
+    )
+    assert resp_close_1 is not None
+    assert resp_close_1["result"]["isError"] is True
+    data_1 = json.loads(resp_close_1["result"]["content"][0]["text"])
+    assert data_1["found"] is True
+    assert data_1["closed"] is False
+    assert data_1["cleanup_failed"] is True
+    assert data_1["remaining_temp_dir"] == str(locked_dir)
+    assert data_1["active_remaining"] == 1
+
+    resp_close_2 = await server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "veil_close_session", "arguments": {"session_id": sid}},
+        }
+    )
+    assert resp_close_2 is not None
+    assert resp_close_2["result"]["isError"] is False
+    data_2 = json.loads(resp_close_2["result"]["content"][0]["text"])
+    assert data_2["found"] is True
+    assert data_2["closed"] is True
+    assert data_2["cleanup_failed"] is False
+    assert data_2["remaining_temp_dir"] is None
+    assert data_2["active_remaining"] == 0
+
+
+@pytest.mark.asyncio
+async def test_camoufox_missing_binary_triggers_start_error_and_honest_doctor(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+    import veilbrowser.engines.camoufox_engine as cfx_mod
+    from veilbrowser.cli import _cmd_doctor
+    from veilbrowser.config.models import EngineConfig
+    from veilbrowser.core.exceptions import EngineUnavailableError
+
+    monkeypatch.setattr(
+        cfx_mod,
+        "_import_camoufox_symbols",
+        lambda: (object, object, lambda **kw: kw),
+    )
+    monkeypatch.setattr(
+        cfx_mod,
+        "check_camoufox_status",
+        lambda: {
+            "package_installed": True,
+            "binary_ready": False,
+            "executable": None,
+            "reason": "binary not fetched",
+        },
+    )
+
+    adapter = cfx_mod.CamoufoxEngineAdapter(
+        engine_config=EngineConfig(backend=EngineBackend.CAMOUFOX),
+        privacy_config=PrivacyConfig(),
+    )
+    with pytest.raises(EngineUnavailableError):
+        await adapter.start()
+
+    rc = _cmd_doctor(VeilConfig(), as_json=True)
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["camoufox_package_installed"] is True
+    assert out["camoufox_binary_ready"] is False
+    assert out["camoufox_installed"] is False
+    assert out["camoufox_reason"] == "binary not fetched"
+
+
+@pytest.mark.asyncio
+async def test_client_runtime_fallback_when_camoufox_session_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import veilbrowser.agent.client as client_mod
+    from veilbrowser.config.models import EngineConfig
+    from veilbrowser.core.exceptions import EngineUnavailableError
+    from veilbrowser.engines.base import EphemeralHandle
+
+    class _FakeBrokenCamoufox:
+        backend = EngineBackend.CAMOUFOX
+
+        async def start(self) -> None:
+            return None
+
+        async def stop(self) -> None:
+            return None
+
+        async def create_ephemeral_handle(self, **kwargs: object) -> EphemeralHandle:
+            raise EngineUnavailableError(
+                "missing binary at runtime",
+                module="engines.camoufox_engine",
+                stage="create_ephemeral_handle",
+            )
+
+    class _FakeFallbackFirefox:
+        def __init__(self, **kwargs: object) -> None:
+            self.backend = EngineBackend.FIREFOX
+            self.started = False
+
+        async def start(self) -> None:
+            self.started = True
+
+        async def stop(self) -> None:
+            return None
+
+        async def create_ephemeral_handle(self, **kwargs: object) -> EphemeralHandle:
+            async def _noop_close() -> None:
+                return None
+
+            class _FakeContext:
+                pages: list[object] = []
+
+                def on(self, *_args: object, **_kw: object) -> None:
+                    return None
+
+            return EphemeralHandle(
+                session_id=str(kwargs["session_id"]),
+                backend_used=EngineBackend.FIREFOX,
+                page=object(),
+                context=_FakeContext(),
+                profile=kwargs["profile"],  # type: ignore[arg-type]
+                proxy=kwargs["proxy"],  # type: ignore[arg-type]
+                interceptor=kwargs["interceptor"],  # type: ignore[arg-type]
+                _close_callback=_noop_close,
+            )
+
+    monkeypatch.setattr(client_mod, "PlaywrightEngineAdapter", _FakeFallbackFirefox)
+
+    cfg = VeilConfig(
+        engine=EngineConfig(
+            backend=EngineBackend.CAMOUFOX,
+            fallback_to_standard=True,
+        )
+    )
+    client = client_mod.VeilBrowserClient(cfg)
+    client._engine = _FakeBrokenCamoufox()  # type: ignore[assignment]
+    client._owns_engine = True
+
+    async with client.new_fresh_session() as session:
+        assert session.backend_used == EngineBackend.FIREFOX.value
+    await client.close()
+
+
+def test_ignore_https_errors_default_false_and_cli_override() -> None:
+    from veilbrowser.cli import _build_parser, _load_config
+
+    default_cfg = VeilConfig.from_yaml(Path("config/default.yaml"))
+    assert default_cfg.engine.ignore_https_errors is False
+
+    parser = _build_parser()
+    args = parser.parse_args(["--ignore-https-errors", "doctor"])
+    loaded = _load_config(args)
+    assert loaded.engine.ignore_https_errors is True

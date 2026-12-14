@@ -63,33 +63,39 @@ class EphemeralHandle:
     _context_closed: bool = field(default=False, repr=False)
     closed: bool = False
     cleanup_failed: bool = False
+    context_close_failed: bool = False
 
     async def close(self) -> bool:
-        """冪等釋放頁面、瀏覽器上下文與暫存目錄；若暫存刪除失敗允許重試並明確回傳 False。"""
+        """冪等釋放頁面、瀏覽器上下文與暫存目錄；僅在上下文關閉且暫存清空時回傳 True。"""
         errors: list[str] = []
 
         if not self._context_closed:
-            self._context_closed = True
             try:
                 if self._close_callback is not None:
                     await self._close_callback()
                 elif self.context is not None:
                     await self.context.close()
+                self._context_closed = True
+                self.context_close_failed = False
             except Exception as exc:  # noqa: BLE001 - 記錄關閉失敗但不阻斷後續暫存清理
+                self.context_close_failed = True
                 errors.append(f"context close failed: {exc}")
 
         if self.temp_dir is not None and self.temp_dir.exists():
             removed, rm_err = await remove_dir_with_retry(self.temp_dir)
             if not removed:
                 self.cleanup_failed = True
-                self.closed = False
                 errors.append(f"temp_dir cleanup failed ({self.temp_dir}): {rm_err}")
             else:
                 self.cleanup_failed = False
-                self.closed = True
         else:
             self.cleanup_failed = False
-            self.closed = True
+
+        self.closed = (
+            self._context_closed
+            and not self.cleanup_failed
+            and not self.context_close_failed
+        )
 
         if errors:
             logger.warning(
@@ -97,7 +103,7 @@ class EphemeralHandle:
                 self.session_id,
                 "; ".join(errors),
             )
-        return not self.cleanup_failed
+        return self.closed
 
 
 class BrowserEngineAdapter(ABC):

@@ -31,3 +31,22 @@ jobs:
 
       - name: Run unit and MCP protocol tests
         run: pytest tests/test_unit_modules.py tests/test_mcp_server.py -k "not subprocess" -v
+
+  e2e-firefox:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package and Playwright Firefox
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          playwright install --with-deps firefox
+
+      - name: Run Firefox E2E and MCP stdio subprocess tests
+        run: pytest tests/test_verification_suite.py tests/test_mcp_server.py -k "not test_camoufox_natural_device_and_fresh_visitor" -v

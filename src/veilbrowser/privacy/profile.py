@@ -92,7 +92,7 @@ def detect_host_region() -> Tuple[str, str, str]:
 
     # 僅在系統語系與本機時區區域相容時做微調，避免英文開發機配台灣時區造成矛盾
     try:
-        raw_loc = sys_locale.getdefaultlocale()[0] or ""
+        raw_loc = sys_locale.getlocale()[0] or ""
     except Exception:  # noqa: BLE001
         raw_loc = ""
     norm = raw_loc.replace("_", "-").lower()

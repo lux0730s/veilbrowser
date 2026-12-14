@@ -100,6 +100,7 @@ class EngineConfig(BaseModel):
     backend: EngineBackend = Field(default=EngineBackend.FIREFOX)
     fallback_to_standard: bool = Field(default=True)
     headless: bool = Field(default=True)
+    ignore_https_errors: bool = Field(default=False)
     navigation_timeout_ms: int = Field(default=30000, ge=1000, le=180000)
     action_timeout_ms: int = Field(default=10000, ge=500, le=120000)
 

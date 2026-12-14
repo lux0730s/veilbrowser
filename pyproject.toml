@@ -1,14 +1,14 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "veilbrowser"
-version = "0.1.1"
+version = "0.1.2"
 description = "Local-first ephemeral privacy browser engine with per-session proxy routing and low-token MCP tooling."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = [
     "pydantic>=2.6,<3.0",
     "PyYAML>=6.0,<7.0",

@@ -26,10 +26,14 @@ python -m venv .venv
 pip install -e ".[dev]"
 playwright install firefox
 
-# Recommended: include Camoufox backend
+# Optional: include Camoufox backend (downloads a ~1.3 GB browser binary)
 pip install -e ".[camoufox,dev]"
 python -m camoufox fetch
 ```
+
+> **Camoufox download notes**: `camoufox fetch` downloads a ~1.3 GB browser archive into the system temp directory before unpacking (on Linux VMs with a small `/tmp`, set `TMPDIR=/path/with/space` first; if you hit GitHub API 403 rate limits, set `GITHUB_TOKEN`). Note that newer upstream releases (`0.5.11+`) display a deprecation notice renaming Camoufox to Camoucat. With `fallback_to_standard: true` (default), if the Camoufox package is installed without its browser binary yet, VeilBrowser automatically falls back to Playwright Firefox instead of crashing — check `veilbrowser doctor` to see both `camoufox_package_installed` and `camoufox_binary_ready`.
+
+> **Corporate MITM proxies / custom CAs**: TLS errors are enforced by default. In networks with a corporate SSL-inspection proxy or local self-signed certs, pass `--ignore-https-errors` (or set `engine.ignore_https_errors: true` in `config/default.yaml`).
 
 ## Quick usage
 
@@ -41,7 +45,7 @@ veilbrowser launch
 veilbrowser launch https://example.com
 ```
 
-Closes cleanly and deletes the temporary profile directory on window exit (with short backoff retries; if OS file locks prevent deletion, `EphemeralHandle.close()` reports `cleanup_failed=True` and allows a follow-up retry). While open, HTTP 4xx/5xx, HTTP 200 JSON business errors (`ok: false`, `error`, etc.), failed requests, and console errors stream to stderr/stdout; press Enter in the terminal at any time to snapshot the current page alerts and recent XHR/Fetch calls to `logs/feedback_latest.json` (pass `--no-feedback-log` to avoid writing any diagnostic file).
+Closes cleanly and deletes the temporary profile directory on window exit (with short backoff retries; if OS file locks or context shutdown errors prevent full cleanup, the CLI prints a warning with the remaining path and exits non-zero, and `veil_close_session` reports `closed: false` / `cleanup_failed: true` so callers can retry). While open, HTTP 4xx/5xx, HTTP 200 JSON business errors (`ok: false`, `error`, etc.), failed requests, and console errors stream to stderr/stdout; press Enter in the terminal at any time to snapshot the current page alerts and recent XHR/Fetch calls to `logs/feedback_latest.json` (pass `--no-feedback-log` to avoid writing any diagnostic file).
 
 ### Persistent workspaces (optional)
 
@@ -53,7 +57,7 @@ veilbrowser launch --profile work
 veilbrowser profiles list
 ```
 
-Persistent profiles default to launching your locally installed native Chrome/Firefox/Edge (detected across Windows, macOS, and Linux) with an isolated `--user-data-dir` (no `webdriver` / automation flags), so OAuth/Google logins work normally.
+Persistent profiles default to launching your locally installed native Chrome/Firefox/Edge (Windows verified on real hardware; macOS and Linux paths/PATH lookup are unit-tested with mocks — real-machine feedback welcome) with an isolated `--user-data-dir` (no `webdriver` / automation flags), so OAuth/Google logins work normally.
 
 ### Proxy routing & IP deduplication
 

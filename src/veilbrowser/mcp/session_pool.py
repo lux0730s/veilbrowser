@@ -16,6 +16,21 @@ from veilbrowser.core.session import EphemeralSession
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class SessionCloseResult:
+    """單一 MCP 會話關閉與暫存清理的真實結果。"""
+
+    session_id: str
+    found: bool
+    closed: bool
+    cleanup_failed: bool = False
+    context_close_failed: bool = False
+    remaining_temp_dir: Optional[str] = None
+
+    def __bool__(self) -> bool:
+        return self.closed
+
+
 @dataclass
 class _ManagedEntry:
     session_id: str
@@ -150,18 +165,48 @@ class McpSessionPool:
             entry.last_active_at = time.monotonic()
             return entry.session
 
-    async def close_session(self, session_id: str) -> bool:
-        """立即關閉並徹底銷毀指定會話之瀏覽器與暫存目錄（冪等）。"""
+    async def close_session(self, session_id: str) -> SessionCloseResult:
+        """關閉並嘗試徹底銷毀指定會話之瀏覽器與暫存目錄；若未清乾淨則保留以便重試並誠實回報。"""
         async with self._lock:
             entry = self._entries.pop(session_id, None)
         if entry is None:
-            return False
+            return SessionCloseResult(session_id=session_id, found=False, closed=False)
 
+        context_err = False
         try:
             await entry.session_cm.__aexit__(None, None, None)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Session %s __aexit__ 失敗：%s", session_id, exc)
+            context_err = True
         finally:
-            await entry.client.close()
-        return True
+            try:
+                await entry.client.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Session %s client.close 失敗：%s", session_id, exc)
+                context_err = True
+
+        cleanup_failed = bool(getattr(entry.session, "cleanup_failed", False))
+        ctx_failed = bool(getattr(entry.session, "context_close_failed", False)) or context_err
+        closed_cleanly = (not cleanup_failed) and (not ctx_failed)
+        if hasattr(entry.session, "cleanup_ok"):
+            closed_cleanly = bool(entry.session.cleanup_ok) and (not context_err)
+
+        remaining_dir: Optional[str] = None
+        if not closed_cleanly:
+            temp_dir = getattr(entry.session, "temp_dir", None)
+            if temp_dir is not None and cleanup_failed:
+                remaining_dir = str(temp_dir)
+            async with self._lock:
+                self._entries[session_id] = entry
+
+        return SessionCloseResult(
+            session_id=session_id,
+            found=True,
+            closed=closed_cleanly,
+            cleanup_failed=cleanup_failed,
+            context_close_failed=ctx_failed,
+            remaining_temp_dir=remaining_dir,
+        )
 
     async def close_all(self) -> int:
         """關閉全部活躍會話（用於 MCP Server 結束清理）。"""
