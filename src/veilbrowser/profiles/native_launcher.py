@@ -1,13 +1,14 @@
-"""原生正統瀏覽器獨立空間啟動器（零自動化驅動、支援 Google 帳號安全登入與獨立 Proxy）。"""
+"""原生正統瀏覽器獨立空間啟動器（跨 Windows / macOS / Linux，零自動化驅動）。"""
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
-from urllib.parse import urlparse
+from typing import Callable, Dict, List, Optional
 
 from veilbrowser.core.exceptions import EngineUnavailableError
 from veilbrowser.proxy.base import ProxyEndpoint
@@ -21,36 +22,99 @@ class NativeBrowserBinary:
     executable: Path
 
 
-def detect_native_browser(preferred: Optional[str] = None) -> NativeBrowserBinary:
-    """依優先序偵測本機官方正式版瀏覽器（預設優先 Chrome -> Firefox -> Edge）。"""
-    candidates_map = {
-        "chrome": [
+def _platform_browser_candidates(platform: str) -> Dict[str, List[Path]]:
+    """回傳指定作業系統下各正統瀏覽器之常見安裝路徑清單。"""
+    if platform.startswith("win"):
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        chrome_paths = [
             Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
             Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-            Path(os.environ.get("LOCALAPPDATA", "")) / r"Google\Chrome\Application\chrome.exe",
+        ]
+        if local_app:
+            chrome_paths.append(Path(local_app) / r"Google\Chrome\Application\chrome.exe")
+        return {
+            "chrome": chrome_paths,
+            "firefox": [
+                Path(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
+                Path(r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"),
+            ],
+            "edge": [
+                Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+                Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            ],
+        }
+
+    if platform == "darwin":
+        return {
+            "chrome": [
+                Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            ],
+            "firefox": [
+                Path("/Applications/Firefox.app/Contents/MacOS/firefox"),
+            ],
+            "edge": [
+                Path("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ],
+        }
+
+    # Linux 及其他 POSIX 系統（除固定路徑外亦由 PATH 查表）
+    return {
+        "chrome": [
+            Path("/usr/bin/google-chrome"),
+            Path("/usr/bin/google-chrome-stable"),
+            Path("/usr/bin/chromium"),
+            Path("/usr/bin/chromium-browser"),
         ],
         "firefox": [
-            Path(r"C:\Program Files\Mozilla Firefox\firefox.exe"),
-            Path(r"C:\Program Files (x86)\Mozilla Firefox\firefox.exe"),
+            Path("/usr/bin/firefox"),
+            Path("/snap/bin/firefox"),
         ],
         "edge": [
-            Path(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
-            Path(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            Path("/usr/bin/microsoft-edge"),
+            Path("/usr/bin/microsoft-edge-stable"),
         ],
     }
 
-    order = [preferred.lower()] if preferred and preferred.lower() in candidates_map else [
-        "chrome",
-        "firefox",
-        "edge",
-    ]
+
+_POSIX_WHICH_NAMES: Dict[str, List[str]] = {
+    "chrome": ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"],
+    "firefox": ["firefox"],
+    "edge": ["microsoft-edge", "microsoft-edge-stable"],
+}
+
+
+def detect_native_browser(
+    preferred: Optional[str] = None,
+    *,
+    platform: Optional[str] = None,
+    exists_fn: Optional[Callable[[Path], bool]] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+) -> NativeBrowserBinary:
+    """依優先序偵測本機官方正式版瀏覽器（支援 Windows / macOS / Linux）。"""
+    target_platform = platform or sys.platform
+    check_exists = exists_fn or (lambda p: p.is_file())
+    resolve_which = which_fn or shutil.which
+
+    candidates_map = _platform_browser_candidates(target_platform)
+    order = (
+        [preferred.lower()]
+        if preferred and preferred.lower() in candidates_map
+        else ["chrome", "firefox", "edge"]
+    )
+
     for kind in order:
         for path in candidates_map[kind]:
-            if path.is_file():
+            if check_exists(path):
                 return NativeBrowserBinary(kind=kind, executable=path)
+        if not target_platform.startswith("win"):
+            for cmd_name in _POSIX_WHICH_NAMES.get(kind, []):
+                found = resolve_which(cmd_name)
+                if found:
+                    return NativeBrowserBinary(kind=kind, executable=Path(found))
 
     raise EngineUnavailableError(
-        "找不到本機安裝的官方正式瀏覽器（Chrome / Firefox / Edge）",
+        f"找不到本機安裝的官方正式瀏覽器（Chrome / Firefox / Edge，平台={target_platform}）",
         module="profiles.native_launcher",
         stage="detect",
     )
@@ -86,7 +150,6 @@ def build_native_launch_command(
         cmd.append(start_target)
         return cmd
 
-    # Firefox 原生獨立 Profile 模式（透過 user.js 設定隱私與代理，零自動化驅動）
     _write_firefox_user_js(
         user_data_dir,
         proxy=proxy,
@@ -102,7 +165,7 @@ def _write_firefox_user_js(
     enforce_webrtc_protection: bool,
 ) -> None:
     lines = [
-        '// Auto-generated by VeilBrowser native profile launcher',
+        "// Auto-generated by VeilBrowser native profile launcher",
         'user_pref("toolkit.telemetry.enabled", false);',
         'user_pref("toolkit.telemetry.unified", false);',
         'user_pref("datareporting.healthreport.uploadEnabled", false);',

@@ -151,7 +151,14 @@ class ProxyManager:
             )
             last_info = info
             if info is None:
-                # 無法探測外部 IP（例如離線測試環境），不阻斷瀏覽器啟動
+                if self._config.strict_ip_dedup:
+                    raise ProxyAcquisitionError(
+                        "strict_ip_dedup=true 時無法確認出口 IP，已拒絕放行以避免碰撞",
+                        module="proxy.manager",
+                        stage="acquire_with_dedup",
+                        context={"endpoint": ep.masked_url()},
+                    )
+                # 寬容模式（預設）：離線或外部探測不可達時不阻斷瀏覽器啟動
                 return ep, None
 
             if not self._ip_guard.is_recently_used(info.ip):
@@ -165,7 +172,15 @@ class ProxyManager:
                 info.ip,
             )
 
-        # 達最大重試次數時仍放行最後一次健康出口並更新紀錄，避免無限卡死
+        if self._config.strict_ip_dedup:
+            raise ProxyAcquisitionError(
+                f"已重試 {attempts} 次仍抽到近期使用過的出口 IP，依 strict_ip_dedup=true 拒絕放行",
+                module="proxy.manager",
+                stage="acquire_with_dedup",
+                context={"attempts": attempts},
+            )
+
+        # 寬容模式：達最大重試次數時放行最後一次健康出口並更新紀錄，避免無限卡死
         if last_info is not None:
             self._ip_guard.mark_used(last_info.ip)
         return last_ep, last_info

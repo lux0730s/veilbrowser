@@ -36,6 +36,7 @@ proxy:
   health_check_timeout_sec: 5.0
   enforce_remote_dns: true
   dedup_recent_ips: true
+  strict_ip_dedup: false
   ip_history_path: "logs/ip_history.json"
   ip_cooldown_hours: 24.0
   max_unique_ip_attempts: 3

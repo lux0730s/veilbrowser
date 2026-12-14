@@ -158,6 +158,7 @@ class ProxyConfig(BaseModel):
     failure_cooldown_sec: float = Field(default=60.0, ge=1.0, le=3600.0)
     enforce_remote_dns: bool = Field(default=True)
     dedup_recent_ips: bool = Field(default=True)
+    strict_ip_dedup: bool = Field(default=False)
     ip_history_path: str = Field(default="logs/ip_history.json")
     ip_cooldown_hours: float = Field(default=24.0, ge=0.1, le=720.0)
     max_unique_ip_attempts: int = Field(default=3, ge=1, le=10)

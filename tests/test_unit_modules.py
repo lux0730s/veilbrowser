@@ -444,3 +444,235 @@ def test_native_launcher_command_has_zero_automation_flags(tmp_path: Path) -> No
     assert (ff_dir / "user.js").is_file()
     user_js = (ff_dir / "user.js").read_text(encoding="utf-8")
     assert 'network.proxy.socks_remote_dns", true' in user_js
+
+
+@pytest.mark.asyncio
+async def test_ephemeral_handle_fail_closed_cleanup_and_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from veilbrowser.engines.base import EphemeralHandle
+
+    temp_dir = tmp_path / "veil_locked_profile"
+    temp_dir.mkdir()
+    (temp_dir / "prefs.js").write_text("dummy", encoding="utf-8")
+
+    close_calls = 0
+
+    async def _fake_close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+
+    profile = DeviceProfileGenerator(PrivacyConfig()).generate()
+    handle = EphemeralHandle(
+        session_id="locked_test",
+        backend_used=EngineBackend.CAMOUFOX,
+        page=object(),
+        context=object(),
+        profile=profile,
+        proxy=None,
+        interceptor=PrivacyInterceptor(PrivacyConfig(), matcher=TrackerRuleMatcher([])),
+        temp_dir=temp_dir,
+        _close_callback=_fake_close,
+    )
+
+    real_rmtree = shutil.rmtree
+
+    def _fail_rmtree(path: object, *args: object, **kwargs: object) -> None:
+        raise PermissionError("file still locked")
+
+    monkeypatch.setattr(shutil, "rmtree", _fail_rmtree)
+    ok_first = await handle.close()
+    assert ok_first is False
+    assert handle.cleanup_failed is True
+    assert handle.closed is False
+    assert temp_dir.exists()
+    assert close_calls == 1
+
+    # 檔案鎖釋放後再次呼叫 close() 應成功補刪且不重複關閉 context
+    monkeypatch.setattr(shutil, "rmtree", real_rmtree)
+    ok_second = await handle.close()
+    assert ok_second is True
+    assert handle.cleanup_failed is False
+    assert handle.closed is True
+    assert not temp_dir.exists()
+    assert close_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_camoufox_startup_failure_cleans_up_temp_dir() -> None:
+    import tempfile
+    from types import SimpleNamespace
+    from veilbrowser.config.models import EngineConfig
+    from veilbrowser.core.exceptions import EngineUnavailableError
+    from veilbrowser.engines.camoufox_engine import CamoufoxEngineAdapter
+
+    class _FailingCamoufoxCM:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+        async def __aenter__(self) -> object:
+            raise RuntimeError("simulated browser crash on launch")
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+    adapter = CamoufoxEngineAdapter(
+        engine_config=EngineConfig(),
+        privacy_config=PrivacyConfig(),
+    )
+    adapter._camoufox_cls = _FailingCamoufoxCM
+    adapter._default_addons = SimpleNamespace(UBO="UBO")
+    adapter._launch_options_fn = lambda **kwargs: kwargs
+
+    sid = "failstart_cleanup_check"
+    with pytest.raises(EngineUnavailableError):
+        await adapter.create_ephemeral_handle(
+            session_id=sid,
+            profile=DeviceProfileGenerator(PrivacyConfig()).generate(),
+            proxy=None,
+            interceptor=PrivacyInterceptor(PrivacyConfig(), matcher=TrackerRuleMatcher([])),
+        )
+
+    leftovers = list(Path(tempfile.gettempdir()).glob(f"veil_cfx_{sid}_*"))
+    assert leftovers == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_session_pool_concurrency_race_respects_max_sessions() -> None:
+    from types import SimpleNamespace
+    from veilbrowser.core.exceptions import RetryableError
+    from veilbrowser.mcp.session_pool import McpSessionPool
+
+    counter = 0
+
+    class _FakeSessionCM:
+        def __init__(self, sid: str) -> None:
+            self._sid = sid
+
+        async def __aenter__(self) -> object:
+            return SimpleNamespace(session_id=self._sid)
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+    class _SlowFakeClient:
+        def __init__(self, cfg: VeilConfig, *, fail: bool = False) -> None:
+            self._cfg = cfg
+            self._fail = fail
+
+        async def start(self) -> None:
+            await asyncio.sleep(0.08)
+            if self._fail:
+                raise RuntimeError("boom during start")
+
+        def new_fresh_session(self) -> _FakeSessionCM:
+            nonlocal counter
+            counter += 1
+            return _FakeSessionCM(f"sess_{counter}")
+
+        async def close(self) -> None:
+            return None
+
+    pool = McpSessionPool(
+        VeilConfig(),
+        max_sessions=2,
+        client_factory=lambda cfg: _SlowFakeClient(cfg),
+    )
+
+    results = await asyncio.gather(
+        *[pool.create_session() for _ in range(5)],
+        return_exceptions=True,
+    )
+    succeeded = [r for r in results if not isinstance(r, BaseException)]
+    rejected = [r for r in results if isinstance(r, RetryableError)]
+    assert len(succeeded) == 2
+    assert len(rejected) == 3
+    assert pool.active_count == 2
+    assert pool.pending_count == 0
+    await pool.close_all()
+    assert pool.active_count == 0
+
+    # 驗證啟動失敗不會洩漏 _pending_count 槽位
+    attempts = 0
+
+    def _flaky_factory(cfg: VeilConfig) -> _SlowFakeClient:
+        nonlocal attempts
+        attempts += 1
+        return _SlowFakeClient(cfg, fail=(attempts == 1))
+
+    pool2 = McpSessionPool(VeilConfig(), max_sessions=1, client_factory=_flaky_factory)
+    with pytest.raises(RuntimeError):
+        await pool2.create_session()
+    assert pool2.pending_count == 0
+    sess = await pool2.create_session()
+    assert sess.session_id.startswith("sess_")
+    await pool2.close_all()
+
+
+@pytest.mark.asyncio
+async def test_strict_ip_dedup_fail_closed(tmp_path: Path) -> None:
+    guard = IpHistoryGuard(tmp_path / "strict_ip.json", cooldown_hours=24.0)
+    guard.mark_used("203.0.113.55")
+
+    async def _ok_health(ep: ProxyEndpoint, timeout: float) -> Tuple[bool, float]:
+        return True, 5.0
+
+    cfg = ProxyConfig(
+        mode=ProxyMode.GATEWAY,
+        gateway_url_template="http://u-session-{session_id}:p@127.0.0.1:8000",
+        dedup_recent_ips=True,
+        strict_ip_dedup=True,
+        max_unique_ip_attempts=2,
+    )
+
+    async def _none_probe(ep: ProxyEndpoint | None, timeout: float, remote_dns: bool) -> None:
+        return None
+
+    mgr_none = ProxyManager(cfg, health_probe=_ok_health, ip_probe=_none_probe, ip_guard=guard)
+    with pytest.raises(ProxyAcquisitionError):
+        await mgr_none.acquire_with_dedup(session_id="s1")
+
+    async def _dup_probe(
+        ep: ProxyEndpoint | None, timeout: float, remote_dns: bool
+    ) -> ExitIpInfo:
+        return ExitIpInfo(ip="203.0.113.55")
+
+    mgr_dup = ProxyManager(cfg, health_probe=_ok_health, ip_probe=_dup_probe, ip_guard=guard)
+    with pytest.raises(ProxyAcquisitionError):
+        await mgr_dup.acquire_with_dedup(session_id="s2")
+
+
+def test_detect_native_browser_cross_platform_macos_and_linux() -> None:
+    from veilbrowser.core.exceptions import EngineUnavailableError
+    from veilbrowser.profiles.native_launcher import detect_native_browser
+
+    mac_ff = Path("/Applications/Firefox.app/Contents/MacOS/firefox")
+    detected_mac = detect_native_browser(
+        platform="darwin",
+        exists_fn=lambda p: p == mac_ff,
+        which_fn=lambda _: None,
+    )
+    assert detected_mac.kind == "firefox"
+    assert detected_mac.executable == mac_ff
+
+    detected_linux = detect_native_browser(
+        platform="linux",
+        exists_fn=lambda _: False,
+        which_fn=lambda name: "/usr/local/bin/chromium" if name == "chromium" else None,
+    )
+    assert detected_linux.kind == "chrome"
+    assert detected_linux.executable == Path("/usr/local/bin/chromium")
+
+    with pytest.raises(EngineUnavailableError):
+        detect_native_browser(
+            platform="linux",
+            exists_fn=lambda _: False,
+            which_fn=lambda _: None,
+        )
+
+
+def test_socksio_dependency_installed_for_httpx_socks() -> None:
+    import socksio
+
+    assert hasattr(socksio, "__version__")

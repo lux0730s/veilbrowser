@@ -25,7 +25,11 @@ from veilbrowser.config.models import (
     PrivacyMode,
 )
 from veilbrowser.core.exceptions import EngineUnavailableError
-from veilbrowser.engines.base import BrowserEngineAdapter, EphemeralHandle
+from veilbrowser.engines.base import (
+    BrowserEngineAdapter,
+    EphemeralHandle,
+    remove_dir_with_retry,
+)
 from veilbrowser.engines.playwright_engine import build_firefox_privacy_prefs
 from veilbrowser.privacy.interceptor import PrivacyInterceptor
 from veilbrowser.privacy.profile import DeviceProfile
@@ -197,6 +201,7 @@ class CamoufoxEngineAdapter(BrowserEngineAdapter):
                 await cm.__aexit__(type(exc), exc, exc.__traceback__)
             except Exception:  # noqa: BLE001
                 pass
+            await remove_dir_with_retry(temp_dir)
             raise EngineUnavailableError(
                 f"Camoufox 會話啟動失敗：{exc}",
                 module="engines.camoufox_engine",

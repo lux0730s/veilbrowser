@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import shutil
 from abc import ABC, abstractmethod
@@ -17,9 +18,36 @@ from veilbrowser.proxy.base import ProxyEndpoint
 logger = logging.getLogger(__name__)
 
 
+async def remove_dir_with_retry(
+    path: Optional[Path],
+    *,
+    retries: int = 3,
+    delay_sec: float = 0.15,
+) -> tuple[bool, Optional[str]]:
+    """帶短退避重試地刪除暫存目錄（處理 Windows 瀏覽器關閉後短暫檔案鎖）。
+
+    回傳 (是否已徹底不存在, 最後錯誤訊息)。
+    """
+    if path is None or not path.exists():
+        return True, None
+
+    last_err: Optional[str] = None
+    for attempt in range(max(1, retries)):
+        try:
+            shutil.rmtree(path, ignore_errors=False)
+            if not path.exists():
+                return True, None
+        except OSError as exc:
+            last_err = str(exc)
+        if attempt + 1 < retries:
+            await asyncio.sleep(delay_sec * (attempt + 1))
+
+    return (not path.exists()), last_err
+
+
 @dataclass
 class EphemeralHandle:
-    """單次無痕隔離會話的底層控制柄，負責追蹤與強制清理所有暫存資源。"""
+    """單次無痕隔離會話的底層控制柄，負責追蹤與 fail-closed 清理所有暫存資源。"""
 
     session_id: str
     backend_used: EngineBackend
@@ -32,37 +60,44 @@ class EphemeralHandle:
     temp_dir: Optional[Path] = None
     profile_name: Optional[str] = None
     _close_callback: Optional[Any] = field(default=None, repr=False)
+    _context_closed: bool = field(default=False, repr=False)
     closed: bool = False
+    cleanup_failed: bool = False
 
-    async def close(self) -> None:
-        """冪等釋放頁面、瀏覽器上下文、獨立行程（若有）與暫存目錄。"""
-        if self.closed:
-            return
-        self.closed = True
+    async def close(self) -> bool:
+        """冪等釋放頁面、瀏覽器上下文與暫存目錄；若暫存刪除失敗允許重試並明確回傳 False。"""
         errors: list[str] = []
 
-        try:
-            if self._close_callback is not None:
-                await self._close_callback()
-            elif self.context is not None:
-                await self.context.close()
-        except Exception as exc:  # noqa: BLE001 - 清理階段記錄錯誤但不阻斷後續目錄刪除
-            errors.append(f"context close failed: {exc}")
+        if not self._context_closed:
+            self._context_closed = True
+            try:
+                if self._close_callback is not None:
+                    await self._close_callback()
+                elif self.context is not None:
+                    await self.context.close()
+            except Exception as exc:  # noqa: BLE001 - 記錄關閉失敗但不阻斷後續暫存清理
+                errors.append(f"context close failed: {exc}")
 
         if self.temp_dir is not None and self.temp_dir.exists():
-            try:
-                shutil.rmtree(self.temp_dir, ignore_errors=False)
-            except OSError as exc:
-                # Windows 上檔案句柄可能延遲釋放，改用 ignore_errors 再清理一次並記錄警示
-                shutil.rmtree(self.temp_dir, ignore_errors=True)
-                errors.append(f"temp_dir cleanup warning ({self.temp_dir}): {exc}")
+            removed, rm_err = await remove_dir_with_retry(self.temp_dir)
+            if not removed:
+                self.cleanup_failed = True
+                self.closed = False
+                errors.append(f"temp_dir cleanup failed ({self.temp_dir}): {rm_err}")
+            else:
+                self.cleanup_failed = False
+                self.closed = True
+        else:
+            self.cleanup_failed = False
+            self.closed = True
 
         if errors:
             logger.warning(
-                "Session %s 資源清理過程出現非致命警示：%s",
+                "Session %s 資源清理異常：%s",
                 self.session_id,
                 "; ".join(errors),
             )
+        return not self.cleanup_failed
 
 
 class BrowserEngineAdapter(ABC):

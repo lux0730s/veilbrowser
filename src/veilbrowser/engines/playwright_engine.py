@@ -17,7 +17,11 @@ from veilbrowser.config.models import (
     PrivacyMode,
 )
 from veilbrowser.core.exceptions import EngineUnavailableError
-from veilbrowser.engines.base import BrowserEngineAdapter, EphemeralHandle
+from veilbrowser.engines.base import (
+    BrowserEngineAdapter,
+    EphemeralHandle,
+    remove_dir_with_retry,
+)
 from veilbrowser.privacy.interceptor import PrivacyInterceptor
 from veilbrowser.privacy.profile import DeviceProfile
 from veilbrowser.proxy.base import ProxyEndpoint
@@ -168,12 +172,22 @@ class PlaywrightEngineAdapter(BrowserEngineAdapter):
                 enforce_remote_dns=self._enforce_remote_dns
             )
 
-        context = await self._browser.new_context(**ctx_kwargs)
-        if not interceptor.is_noop:
-            await context.route("**/*", interceptor.handle_playwright_route)
-        page = await context.new_page()
-        page.set_default_navigation_timeout(self._engine_config.navigation_timeout_ms)
-        page.set_default_timeout(self._engine_config.action_timeout_ms)
+        context = None
+        try:
+            context = await self._browser.new_context(**ctx_kwargs)
+            if not interceptor.is_noop:
+                await context.route("**/*", interceptor.handle_playwright_route)
+            page = await context.new_page()
+            page.set_default_navigation_timeout(self._engine_config.navigation_timeout_ms)
+            page.set_default_timeout(self._engine_config.action_timeout_ms)
+        except Exception:
+            if context is not None:
+                try:
+                    await context.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            await remove_dir_with_retry(temp_dir)
+            raise
 
         async def _close_cb() -> None:
             try:

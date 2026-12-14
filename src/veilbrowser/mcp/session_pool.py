@@ -1,4 +1,4 @@
-"""MCP 多會話生命週期池：控管並發上限、閒置自動回收與結束全量清理。"""
+"""MCP 多會話生命週期池：控管並發上限（含預佔位防 Race）、閒置自動回收與結束全量清理。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from veilbrowser.agent.client import VeilBrowserClient
 from veilbrowser.config.models import PrivacyMode, VeilConfig
@@ -30,7 +30,7 @@ class McpSessionPool:
     """管理 AI Agent 透過 MCP 開啟的多個獨立無痕訪客會話。
 
     安全防護：
-    - 強制限制同時活躍會話上限（max_sessions），防止 Agent 失控耗盡記憶體。
+    - 透過鎖內預佔位（_pending_count）嚴格保證活躍＋啟動中會話絕不超過 max_sessions。
     - 自動淘汰超過 idle_timeout_sec 未操作的閒置會話並銷毀暫存目錄。
     - close_all() 保證 Server 退出時零殘留瀏覽器行程。
     """
@@ -41,16 +41,23 @@ class McpSessionPool:
         *,
         max_sessions: int = 5,
         idle_timeout_sec: float = 300.0,
+        client_factory: Optional[Callable[[VeilConfig], Any]] = None,
     ) -> None:
         self._base_config = base_config
         self._max_sessions = max(1, int(max_sessions))
         self._idle_timeout_sec = max(10.0, float(idle_timeout_sec))
+        self._client_factory = client_factory or VeilBrowserClient
         self._entries: Dict[str, _ManagedEntry] = {}
+        self._pending_count = 0
         self._lock = asyncio.Lock()
 
     @property
     def active_count(self) -> int:
         return len(self._entries)
+
+    @property
+    def pending_count(self) -> int:
+        return self._pending_count
 
     async def reap_idle_sessions(self) -> List[str]:
         """回收所有已超過閒置時間的孤兒會話。"""
@@ -74,17 +81,21 @@ class McpSessionPool:
         no_adblock: bool = False,
         strict_mode: bool = False,
     ) -> EphemeralSession:
-        """開啟一個全新無痕訪客會話並納入池中管理。"""
+        """開啟一個全新無痕訪客會話並納入池中管理（鎖內預佔位防並發超開）。"""
         await self.reap_idle_sessions()
 
         async with self._lock:
-            if len(self._entries) >= self._max_sessions:
+            if (len(self._entries) + self._pending_count) >= self._max_sessions:
                 raise RetryableError(
                     f"已達同時活躍會話上限（{self._max_sessions}），請先呼叫 veil_close_session 關閉舊會話",
                     module="mcp.session_pool",
                     stage="create_session",
-                    context={"active_sessions": list(self._entries.keys())},
+                    context={
+                        "active_sessions": list(self._entries.keys()),
+                        "pending_count": self._pending_count,
+                    },
                 )
+            self._pending_count += 1
 
         cfg = self._base_config.model_copy(deep=True)
         if headless is not None:
@@ -96,27 +107,33 @@ class McpSessionPool:
         if strict_mode:
             cfg.privacy.mode = PrivacyMode.STRICT
 
-        client = VeilBrowserClient(cfg)
-        await client.start()
-        session_cm = client.new_fresh_session()
+        client = self._client_factory(cfg)
         try:
-            session = await session_cm.__aenter__()
-        except Exception:
-            await client.close()
-            raise
+            await client.start()
+            session_cm = client.new_fresh_session()
+            try:
+                session = await session_cm.__aenter__()
+            except Exception:
+                await client.close()
+                raise
 
-        now = time.monotonic()
-        entry = _ManagedEntry(
-            session_id=session.session_id,
-            client=client,
-            session_cm=session_cm,
-            session=session,
-            created_at=now,
-            last_active_at=now,
-        )
-        async with self._lock:
-            self._entries[session.session_id] = entry
-        return session
+            now = time.monotonic()
+            entry = _ManagedEntry(
+                session_id=session.session_id,
+                client=client,
+                session_cm=session_cm,
+                session=session,
+                created_at=now,
+                last_active_at=now,
+            )
+            async with self._lock:
+                self._entries[session.session_id] = entry
+                self._pending_count -= 1
+            return session
+        except Exception:
+            async with self._lock:
+                self._pending_count = max(0, self._pending_count - 1)
+            raise
 
     async def get_session(self, session_id: str) -> EphemeralSession:
         """依 session_id 取得活躍會話並更新最後活動時間。"""

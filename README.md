@@ -41,7 +41,7 @@ veilbrowser launch
 veilbrowser launch https://example.com
 ```
 
-Closes cleanly and deletes the temporary profile directory on window exit. While open, HTTP 4xx/5xx, HTTP 200 JSON business errors (`ok: false`, `error`, etc.), failed requests, and console errors stream to stderr/stdout; press Enter in the terminal at any time to snapshot the current page alerts and recent XHR/Fetch calls to `logs/feedback_latest.json`.
+Closes cleanly and deletes the temporary profile directory on window exit (with short backoff retries; if OS file locks prevent deletion, `EphemeralHandle.close()` reports `cleanup_failed=True` and allows a follow-up retry). While open, HTTP 4xx/5xx, HTTP 200 JSON business errors (`ok: false`, `error`, etc.), failed requests, and console errors stream to stderr/stdout; press Enter in the terminal at any time to snapshot the current page alerts and recent XHR/Fetch calls to `logs/feedback_latest.json` (pass `--no-feedback-log` to avoid writing any diagnostic file).
 
 ### Persistent workspaces (optional)
 
@@ -53,7 +53,7 @@ veilbrowser launch --profile work
 veilbrowser profiles list
 ```
 
-Persistent profiles default to launching your locally installed native Chrome/Firefox/Edge with an isolated `--user-data-dir` (no `webdriver` / automation flags), so OAuth/Google logins work normally.
+Persistent profiles default to launching your locally installed native Chrome/Firefox/Edge (detected across Windows, macOS, and Linux) with an isolated `--user-data-dir` (no `webdriver` / automation flags), so OAuth/Google logins work normally.
 
 ### Proxy routing & IP deduplication
 
@@ -72,6 +72,8 @@ veilbrowser proxy check
 ```
 
 When using a metered proxy, pass `--proxy-saver` to drop images/media while keeping JS, CSS, and fonts intact.
+
+> **Proxy probing & strict mode**: When `proxy.dedup_recent_ips` is enabled (default for non-direct modes), VeilBrowser probes the proxy exit IP via `https://ipwho.is/` (fallback `https://api.ipify.org?format=json`) over the configured proxy. Set `dedup_recent_ips: false` to disable third-party IP probes altogether, or set `strict_ip_dedup: true` to fail closed if probing fails or all retries return a recently used IP.
 
 ### Python SDK
 
@@ -121,6 +123,7 @@ src/veilbrowser/
 - **No CAPTCHA solving**: VeilBrowser does not bypass CAPTCHAs or proof-of-work challenges. When a site prompts for human verification, automation should stop and hand off to a user.
 - **Canvas-only UIs**: semantic compression relies on the browser's accessibility tree. Sites that render buttons exclusively inside `<canvas>` with no ARIA roles will not appear in `@e1` snapshots.
 - **IP reputation still matters**: clean browser isolation alone will not prevent rate-limiting or IP-velocity checks if the same IP hits the same endpoint repeatedly.
+- **Browser ephemerality vs. local logs**: each ephemeral session deletes its temporary browser profile (cookies, cache, storage) on exit, but optional diagnostic snapshots (`logs/feedback_*.json`) and hashed IP history (`logs/ip_history.json`) are stored locally unless disabled (`--no-feedback-log`, `dedup_recent_ips: false`). See [docs/security.md](docs/security.md) for details.
 
 ## Development
 

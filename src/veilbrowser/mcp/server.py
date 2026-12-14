@@ -23,7 +23,7 @@ from veilbrowser.proxy.manager import ProxyManager
 logger = logging.getLogger(__name__)
 
 SERVER_NAME = "veilbrowser"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.1.1"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [

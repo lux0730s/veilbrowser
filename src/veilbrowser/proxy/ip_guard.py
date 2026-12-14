@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -34,35 +33,12 @@ class ExitIpInfo:
         return asdict(self)
 
 
-def _fetch_json_sync_via_requests(
-    url: str,
-    proxy_url: Optional[str],
-    timeout_sec: float,
-) -> Dict[str, Any]:
-    """支援 SOCKS5/SOCKS5h 的同步請求備援（利用已安裝之 requests + PySocks）。"""
-    import requests  # type: ignore[import-untyped]
-
-    proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
-    resp = requests.get(
-        url,
-        proxies=proxies,
-        timeout=timeout_sec,
-        headers={"Accept": "application/json"},
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    return data if isinstance(data, dict) else {}
-
-
 async def _fetch_json(
     url: str,
     proxy_url: Optional[str],
     timeout_sec: float,
 ) -> Dict[str, Any]:
-    if proxy_url and proxy_url.lower().startswith("socks"):
-        return await asyncio.to_thread(
-            _fetch_json_sync_via_requests, url, proxy_url, timeout_sec
-        )
+    """統一透過已宣告之 httpx[socks] 進行 HTTP / HTTPS / SOCKS5 / SOCKS5h 請求。"""
     async with httpx.AsyncClient(
         proxy=proxy_url,
         timeout=timeout_sec,
