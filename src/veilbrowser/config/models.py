@@ -64,6 +64,7 @@ def _expand_env_placeholders(obj: Any, env_map: Dict[str, str]) -> Any:
 class EngineBackend(str, Enum):
     """支援的瀏覽器引擎類型。"""
 
+    AUTO = "auto"
     CAMOUFOX = "camoufox"
     FIREFOX = "firefox"
     CHROMIUM = "chromium"
@@ -97,7 +98,7 @@ class PrivacyMode(str, Enum):
 class EngineConfig(BaseModel):
     """瀏覽器引擎設定。"""
 
-    backend: EngineBackend = Field(default=EngineBackend.FIREFOX)
+    backend: EngineBackend = Field(default=EngineBackend.AUTO)
     fallback_to_standard: bool = Field(default=True)
     headless: bool = Field(default=True)
     ignore_https_errors: bool = Field(default=False)

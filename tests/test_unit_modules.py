@@ -48,7 +48,7 @@ from veilbrowser.ui.startpage import render_startpage_html
 
 def test_load_default_yaml_config() -> None:
     cfg = VeilConfig.from_yaml(Path("config/default.yaml"))
-    assert cfg.engine.backend == EngineBackend.CAMOUFOX
+    assert cfg.engine.backend == EngineBackend.AUTO
     assert cfg.engine.fallback_to_standard is True
     assert cfg.privacy.mode == PrivacyMode.BALANCED
     assert cfg.privacy.profile_strategy == ProfileStrategy.MATCH_HOST
@@ -959,3 +959,25 @@ def test_ignore_https_errors_default_false_and_cli_override() -> None:
     args = parser.parse_args(["--ignore-https-errors", "doctor"])
     loaded = _load_config(args)
     assert loaded.engine.ignore_https_errors is True
+
+
+def test_auto_backend_resolves_cleanly_for_both_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import veilbrowser.engines.factory as factory_mod
+
+    monkeypatch.setattr(
+        factory_mod,
+        "check_camoufox_status",
+        lambda: {"package_installed": False, "binary_ready": False, "executable": None, "reason": "missing"},
+    )
+    assert factory_mod.resolve_effective_backend(EngineBackend.AUTO) == EngineBackend.FIREFOX
+    assert factory_mod.resolve_effective_backend(EngineBackend.CAMOUFOX) == EngineBackend.CAMOUFOX
+
+    monkeypatch.setattr(
+        factory_mod,
+        "check_camoufox_status",
+        lambda: {"package_installed": True, "binary_ready": True, "executable": "camoufox", "reason": None},
+    )
+    assert factory_mod.resolve_effective_backend(EngineBackend.AUTO) == EngineBackend.CAMOUFOX
+    assert factory_mod.resolve_effective_backend(EngineBackend.FIREFOX) == EngineBackend.FIREFOX

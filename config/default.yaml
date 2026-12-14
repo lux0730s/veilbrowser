@@ -2,8 +2,9 @@
 # Supports ${ENV_VAR:-default} expansion from .env or environment variables.
 
 engine:
-  # Primary backend: "camoufox" (optional), fallback: "firefox" or "chromium"
-  backend: "camoufox"
+  # "auto": uses Camoufox when its browser binary is ready, otherwise Playwright Firefox cleanly
+  # Explicit options: "firefox" | "chromium" | "camoufox"
+  backend: "auto"
   fallback_to_standard: true
   headless: true
   ignore_https_errors: false

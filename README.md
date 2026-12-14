@@ -22,16 +22,23 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate
 # Linux/macOS: source .venv/bin/activate
 
-# Standard Playwright backend only
+# Quick start (~100 MB, works out of the box with backend: auto -> Firefox)
 pip install -e ".[dev]"
 playwright install firefox
+```
 
-# Optional: include Camoufox backend (downloads a ~1.3 GB browser binary)
-pip install -e ".[camoufox,dev]"
+`config/default.yaml` uses `backend: "auto"`, so this quick install works immediately with Playwright Firefox (ephemeral profiles, ARIA `@e1` snapshots, MCP server, per-session proxy routing) and zero extra setup.
+
+### Optional: C++-level anti-detect engine (Camoufox)
+
+If you need C++-level fingerprint hardening against strict device-risk checks, install the optional Camoufox backend. Once its browser binary is fetched, `backend: "auto"` automatically upgrades to Camoufox on the next run with no config changes needed:
+
+```bash
+pip install -e ".[camoufox]"
 python -m camoufox fetch
 ```
 
-> **Camoufox download notes**: `camoufox fetch` downloads a ~1.3 GB browser archive into the system temp directory before unpacking (on Linux VMs with a small `/tmp`, set `TMPDIR=/path/with/space` first; if you hit GitHub API 403 rate limits, set `GITHUB_TOKEN`). Note that newer upstream releases (`0.5.11+`) display a deprecation notice renaming Camoufox to Camoucat. With `fallback_to_standard: true` (default), if the Camoufox package is installed without its browser binary yet, VeilBrowser automatically falls back to Playwright Firefox instead of crashing — check `veilbrowser doctor` to see both `camoufox_package_installed` and `camoufox_binary_ready`.
+> **Camoufox download notes**: `camoufox fetch` downloads a ~1.3 GB upstream browser archive from GitHub into the system temp directory before unpacking (on Linux VMs with a small `/tmp`, set `TMPDIR=/path/with/space` first; if you hit GitHub API 403 rate limits, set `GITHUB_TOKEN`). Newer upstream releases (`0.5.11+`) display a deprecation notice renaming Camoufox to Camoucat. If only the Python package is installed without the binary yet, `backend: "auto"` (and `fallback_to_standard: true`) continues using Playwright Firefox cleanly — run `veilbrowser doctor` to see `effective_backend`, `camoufox_package_installed`, and `camoufox_binary_ready`.
 
 > **Corporate MITM proxies / custom CAs**: TLS errors are enforced by default. In networks with a corporate SSL-inspection proxy or local self-signed certs, pass `--ignore-https-errors` (or set `engine.ignore_https_errors: true` in `config/default.yaml`).
 

@@ -30,7 +30,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--backend",
         choices=[b.value for b in EngineBackend],
         default=None,
-        help="覆蓋瀏覽器核心引擎（firefox / chromium / camoufox）",
+        help="覆蓋瀏覽器核心引擎（auto / firefox / chromium / camoufox）",
     )
     parser.add_argument(
         "--proxy-mode",
@@ -514,12 +514,14 @@ async def _cmd_observe(cfg: VeilConfig, url: str, as_json: bool) -> int:
 
 def _cmd_doctor(cfg: VeilConfig, as_json: bool) -> int:
     from veilbrowser.engines.camoufox_engine import check_camoufox_status
+    from veilbrowser.engines.factory import resolve_effective_backend
 
     client = VeilBrowserClient(cfg)
     cfx = check_camoufox_status()
 
     report = {
         "configured_backend": cfg.engine.backend.value,
+        "effective_backend": resolve_effective_backend(cfg.engine.backend).value,
         "fallback_to_standard": cfg.engine.fallback_to_standard,
         "ignore_https_errors": cfg.engine.ignore_https_errors,
         "camoufox_installed": bool(cfx["package_installed"] and cfx["binary_ready"]),
