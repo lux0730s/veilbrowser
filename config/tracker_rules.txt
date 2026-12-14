@@ -1,0 +1,63 @@
+# Default pure ad & cross-site analytics domain blocklist.
+# Avoids blocking functional error-monitoring or verification scripts.
+
+# Analytics & Ad Telemetry
+google-analytics.com
+googletagmanager.com
+googletagservices.com
+analytics.google.com
+stats.g.doubleclick.net
+doubleclick.net
+googlesyndication.com
+googleadservices.com
+adservice.google.com
+hotjar.com
+static.hotjar.com
+mixpanel.com
+api-js.mixpanel.com
+segment.io
+cdn.segment.com
+api.segment.io
+amplitude.com
+api.amplitude.com
+heap-analytics.com
+heapanalytics.com
+fullstory.com
+rs.fullstory.com
+clarity.ms
+mouseflow.com
+crazyegg.com
+
+# Social Ad Pixels
+connect.facebook.net
+facebook.com/tr
+pixel.facebook.com
+analytics.tiktok.com
+ads-twitter.com
+static.ads-twitter.com
+t.co/i/adsct
+px.ads.linkedin.com
+snap.licdn.com
+bat.bing.com
+sc-static.net
+ct.pinterest.com
+redditstatic.com/ads
+alb.reddit.com
+
+# Ad Networks & Data Brokers
+adnxs.com
+criteo.com
+criteo.net
+taboola.com
+outbrain.com
+pubmatic.com
+rubiconproject.com
+openx.net
+casalemedia.com
+scorecardresearch.com
+quantserve.com
+bluekai.com
+demdex.net
+krxd.net
+rlcdn.com
+tapad.com

@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "veilbrowser": {
+      "command": "<INSTALL_DIR>\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "veilbrowser.cli",
+        "--config",
+        "<INSTALL_DIR>\\config\\default.yaml",
+        "mcp",
+        "--max-sessions",
+        "5",
+        "--idle-timeout",
+        "300"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

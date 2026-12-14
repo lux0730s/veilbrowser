@@ -1,0 +1,11 @@
+.venv/
+.playwright-browsers/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+.env
+logs/
+config/mcp_config.generated.json

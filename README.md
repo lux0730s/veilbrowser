@@ -1,0 +1,137 @@
+# VeilBrowser
+
+A local-first browser runtime built around two practical constraints:
+
+1. **Fresh-visitor isolation without broken browser APIs** — each session runs in a disposable temporary profile (wiped on exit) with optional C++-level fingerprint consistency via [Camoufox](https://github.com/daijro/camoufox) and per-session proxy routing.
+2. **Low-token automation for LLM agents** — pages are compressed from Playwright's native ARIA tree into short element refs (`@e1`, `@e2`, ...) without injecting markers into the DOM, exposed over a lightweight stdio MCP server.
+
+## Why this exists
+
+Most browser automation tools fall into one of two camps:
+- Agent harnesses (Playwright MCP, browser-use, etc.) optimize for LLM ergonomics but run stock Playwright contexts that expose `navigator.webdriver` and lack per-session proxy/IP deduplication.
+- Anti-detect browsers focus on fingerprint spoofing for manual multi-accounting, usually closed-source and without token-efficient page snapshots.
+
+VeilBrowser sits between them as a small, swappable Python package you run locally with no hosted backend.
+
+## Install
+
+Requires Python 3.10+.
+
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
+
+# Standard Playwright backend only
+pip install -e ".[dev]"
+playwright install firefox
+
+# Recommended: include Camoufox backend
+pip install -e ".[camoufox,dev]"
+python -m camoufox fetch
+```
+
+## Quick usage
+
+### Interactive browsing (ephemeral)
+
+```bash
+veilbrowser launch
+# or jump directly to a URL
+veilbrowser launch https://example.com
+```
+
+Closes cleanly and deletes the temporary profile directory on window exit. While open, HTTP 4xx/5xx, HTTP 200 JSON business errors (`ok: false`, `error`, etc.), failed requests, and console errors stream to stderr/stdout; press Enter in the terminal at any time to snapshot the current page alerts and recent XHR/Fetch calls to `logs/feedback_latest.json`.
+
+### Persistent workspaces (optional)
+
+If you want a separate persistent browser profile (bookmarks, logins) isolated from your main browser and stored outside the repo (`%LOCALAPPDATA%/VeilBrowser/profiles` on Windows, `~/.local/share/veilbrowser/profiles` on Linux/macOS):
+
+```bash
+veilbrowser launch --profile daily
+veilbrowser launch --profile work
+veilbrowser profiles list
+```
+
+Persistent profiles default to launching your locally installed native Chrome/Firefox/Edge with an isolated `--user-data-dir` (no `webdriver` / automation flags), so OAuth/Google logins work normally.
+
+### Proxy routing & IP deduplication
+
+Copy `.env.example` to `.env` and set `VEIL_PROXY_MODE`:
+
+- `direct` — no proxy (default)
+- `gateway` — rotating residential/ISP proxy template using `{session_id}`
+- `pool` — comma-separated list of HTTP/SOCKS5 endpoints with health checks and cooldowns
+- `warp` — local Cloudflare WARP proxy (`127.0.0.1:40000`)
+- `tor` — local Tor SOCKS5 (`9050` or Tor Browser `9150`) with `SIGNAL NEWNYM`
+
+Verify isolation before launching:
+
+```bash
+veilbrowser proxy check
+```
+
+When using a metered proxy, pass `--proxy-saver` to drop images/media while keeping JS, CSS, and fonts intact.
+
+### Python SDK
+
+```python
+import asyncio
+from veilbrowser import VeilBrowserClient
+
+async def main():
+    async with VeilBrowserClient.from_yaml("config/default.yaml") as client:
+        async with client.new_fresh_session() as session:
+            snap = await session.goto("https://news.ycombinator.com")
+            print(snap.to_prompt_text())
+            print(f"Compression: {snap.compression_ratio * 100:.1f}%")
+
+asyncio.run(main())
+```
+
+### MCP server
+
+Start the stdio JSON-RPC 2.0 server:
+
+```bash
+veilbrowser mcp --max-sessions 5 --idle-timeout 300
+```
+
+See [docs/mcp.md](docs/mcp.md) for client configuration examples (Claude Desktop, Cursor, generic stdio clients) and the 9 exposed tools.
+
+## Project layout
+
+```text
+src/veilbrowser/
+  config/       # Pydantic v2 models + .env placeholder loader
+  core/         # Typed exceptions + EphemeralSession lifecycle
+  engines/      # BrowserEngineAdapter (Camoufox + Playwright fallback)
+  privacy/      # Tracker matcher, bandwidth saver, consistent host-aligned profiles
+  proxy/        # ProxyManager (direct/pool/tor/warp/gateway) + SHA-256 IP dedup
+  semantic/     # Native ARIA snapshot parser (@e1 refs, zero DOM injection)
+  diagnostics/  # Network/console/HTTP-200 business error feedback collector
+  profiles/     # Persistent profile storage + native browser launcher
+  mcp/          # Stdio JSON-RPC 2.0 server + idle-reaping session pool
+  ui/           # Offline startpage renderer
+```
+
+## Limitations & tradeoffs
+
+- **Cold start latency**: each fresh Camoufox session takes ~5–7s and ~300 MB RAM because it launches an isolated browser instance rather than reusing shared state. If you need 100+ concurrent scrapers on unprotected pages, use a lightweight headless engine instead.
+- **No CAPTCHA solving**: VeilBrowser does not bypass CAPTCHAs or proof-of-work challenges. When a site prompts for human verification, automation should stop and hand off to a user.
+- **Canvas-only UIs**: semantic compression relies on the browser's accessibility tree. Sites that render buttons exclusively inside `<canvas>` with no ARIA roles will not appear in `@e1` snapshots.
+- **IP reputation still matters**: clean browser isolation alone will not prevent rate-limiting or IP-velocity checks if the same IP hits the same endpoint repeatedly.
+
+## Development
+
+```bash
+# Fast offline unit + MCP protocol tests
+pytest tests/test_unit_modules.py tests/test_mcp_server.py -k "not subprocess" -v
+
+# Full end-to-end suite (requires downloaded Firefox / Camoufox binaries)
+pytest -v
+```
+
+## License
+
+MIT. Note that optional third-party browser cores (such as Camoufox, MPL-2.0) retain their own licenses and are isolated behind `engines/`. See [docs/security.md](docs/security.md).

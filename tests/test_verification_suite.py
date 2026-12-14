@@ -1,0 +1,477 @@
+"""VeilBrowser 端對端驗收測試套件：
+實測「每次造訪都像全新訪客」、「追蹤器與省流攔截」、「WebRTC 防洩漏」、
+「低 Token 語意壓縮率 + @e1 零污染互動」以及「Camoufox 安全降級」。
+"""
+
+from __future__ import annotations
+
+import secrets
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import Any, Dict, List, Tuple
+
+import pytest
+
+from veilbrowser.agent import VeilBrowserClient
+from veilbrowser.config import (
+    EngineBackend,
+    EngineConfig,
+    PrivacyConfig,
+    PrivacyMode,
+    ProxyConfig,
+    ProxyMode,
+    VeilConfig,
+)
+from veilbrowser.core.exceptions import ElementNotFoundError, EngineUnavailableError
+
+
+def _build_noisy_test_page(visitor_id: str, returning: bool) -> str:
+    # 刻意塞入模擬真實電商／新聞網站的大量 HTML/CSS/SVG/Layout 雜訊（約 25KB+）
+    noise_blocks = "\n".join(
+        f'<div class="layout-wrapper-{i}" data-track="impression-{i}" '
+        f'style="margin:0;padding:0;box-sizing:border-box;display:none">'
+        f'<span class="seo-meta">metadata-token-{i}-abcdefghijklmopqrstuvwxyz</span></div>'
+        for i in range(180)
+    )
+    return f"""<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="utf-8" />
+  <title>VeilBrowser 隱私與低成本驗收測試站</title>
+  <link rel="preload" href="/static/fake-font.woff2" as="font" />
+  <script async src="https://stats.g.doubleclick.net/r/collect?v=1"></script>
+</head>
+<body>
+  <header>
+    <h1>隱私瀏覽器驗收頁面</h1>
+    <p id="server-status">visitor={visitor_id} returning={'true' if returning else 'false'}</p>
+    <p id="client-storage-status">loading</p>
+  </header>
+  <main>
+    <img src="/static/hero-banner.png" alt="banner" width="600" height="300" />
+    <label for="q">搜尋商品</label>
+    <input id="q" aria-label="搜尋商品" type="text" placeholder="請輸入關鍵字" />
+    <button id="submit-btn" type="button" onclick="handleSearch()">查詢</button>
+    <label><input id="agree" type="checkbox" aria-label="訂閱通知" /> 訂閱通知</label>
+    <a href="#terms">查看條款</a>
+    <div id="search-output">尚未查詢</div>
+  </main>
+  {noise_blocks}
+  <script>
+    (function() {{
+      const prevLocal = localStorage.getItem('veil_returning_uid');
+      const prevSession = sessionStorage.getItem('veil_session_mark');
+      document.getElementById('client-storage-status').textContent =
+        'prevLocal=' + (prevLocal || 'NONE') + ' prevSession=' + (prevSession || 'NONE');
+      localStorage.setItem('veil_returning_uid', '{visitor_id}');
+      sessionStorage.setItem('veil_session_mark', 'marked_{visitor_id}');
+    }})();
+    function handleSearch() {{
+      const val = document.getElementById('q').value;
+      document.getElementById('search-output').textContent = '查詢結果：' + val;
+    }}
+  </script>
+</body>
+</html>"""
+
+
+class _TrackingTestServer:
+    """本機模擬追蹤型網站（種 Cookie、記錄回訪次數、提供圖片/字型端點）。"""
+
+    def __init__(self) -> None:
+        self.visits: List[Dict[str, Any]] = []
+        self._server: HTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self.base_url: str = ""
+
+    def start(self) -> None:
+        visits = self.visits
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path.startswith("/api/soft-error"):
+                    soft_body = (
+                        b'{"ok":false,"message":"soft_register_error","secret":"MASK_ME"}'
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(soft_body)))
+                    self.end_headers()
+                    self.wfile.write(soft_body)
+                    return
+                if self.path.startswith("/api/fail-check"):
+                    err_body = (
+                        b'{"error":"mock_register_error","token":"SHOULD_MASK","reason":"rate_limit"}'
+                    )
+                    self.send_response(403)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(err_body)))
+                    self.end_headers()
+                    self.wfile.write(err_body)
+                    return
+                if self.path.startswith("/static/"):
+                    body = b"0" * 4096
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                cookie_header = self.headers.get("Cookie", "")
+                returning = "veil_vid=" in cookie_header
+                if returning:
+                    visitor_id = cookie_header.split("veil_vid=", 1)[1].split(";", 1)[0]
+                else:
+                    visitor_id = f"v_{secrets.token_hex(6)}"
+
+                visits.append(
+                    {
+                        "visitor_id": visitor_id,
+                        "returning": returning,
+                        "cookie_header": cookie_header,
+                        "accept_language": self.headers.get("Accept-Language", ""),
+                    }
+                )
+
+                html = _build_noisy_test_page(visitor_id, returning).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header(
+                    "Set-Cookie",
+                    f"veil_vid={visitor_id}; Path=/; Max-Age=86400; SameSite=Lax",
+                )
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+        self._server = HTTPServer(("127.0.0.1", 0), Handler)
+        port = self._server.server_address[1]
+        self.base_url = f"http://127.0.0.1:{port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+            self._thread = None
+
+
+@pytest.fixture
+def tracking_server() -> Any:
+    srv = _TrackingTestServer()
+    srv.start()
+    try:
+        yield srv
+    finally:
+        srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_fresh_visitor_isolation_and_low_token_compression(
+    tracking_server: _TrackingTestServer,
+) -> None:
+    """核心端對端驗收：連續 3 次造訪皆被伺服器與前端視為全新訪客，並達成高壓縮率與低成本互動。"""
+    cfg = VeilConfig(
+        engine=EngineConfig(backend=EngineBackend.FIREFOX, headless=True),
+        privacy=PrivacyConfig(
+            mode=PrivacyMode.STRICT,
+            ephemeral_storage=True,
+            block_trackers=True,
+            tracker_rules_path="config/tracker_rules.txt",
+            bandwidth_saver=True,
+            enforce_webrtc_protection=True,
+        ),
+        proxy=ProxyConfig(mode=ProxyMode.DIRECT),
+    )
+
+    seen_profiles: List[Tuple[int, int, str]] = []
+    temp_dirs = []
+
+    async with VeilBrowserClient(cfg) as client:
+        for idx in range(3):
+            async with client.new_fresh_session() as session:
+                temp_dirs.append(session.temp_dir)
+                seen_profiles.append(
+                    (
+                        session.profile.viewport_width,
+                        session.profile.viewport_height,
+                        session.profile.timezone_id,
+                    )
+                )
+                snapshot = await session.goto(tracking_server.base_url, wait_until="load")
+
+                # 1. 前端進入時絕不應讀到前一次殘留的 localStorage / sessionStorage
+                assert "prevLocal=NONE prevSession=NONE" in snapshot.text_summary
+                assert "returning=false" in snapshot.text_summary
+
+                # 2. WebRTC 防真實 IP 洩漏驗證
+                rtc_type = await session.page.evaluate("() => typeof window.RTCPeerConnection")
+                assert rtc_type == "undefined"
+
+                # 3. 追蹤器與省流攔截驗證
+                stats = session.traffic_stats
+                assert stats["blocked_trackers"] >= 1
+                assert stats["blocked_bandwidth_saver"] >= 1
+
+                # 4. 低 Token 語意壓縮率驗證（應大幅低於原始 25KB+ HTML）
+                assert snapshot.raw_html_chars > 20000
+                assert snapshot.compression_ratio >= 0.85
+
+                # 5. 只在第一輪實測 @e1 填入文字與點擊按鈕，並驗證零 DOM 污染
+                if idx == 0:
+                    textbox = next(el for el in snapshot.elements if el.role == "textbox")
+                    button = next(el for el in snapshot.elements if el.role == "button")
+                    fill_res = await session.fill(textbox.ref, "隱私瀏覽器")
+                    assert fill_res.ok is True
+                    click_res = await session.click(button.ref)
+                    assert click_res.ok is True
+
+                    after = await session.observe()
+                    assert "查詢結果：隱私瀏覽器" in after.text_summary
+
+                    # 確認未在 DOM 上遺留任何代理標記
+                    injected_count = await session.page.evaluate(
+                        "() => document.querySelectorAll('[data-agent-id],[data-veil-ref]').length"
+                    )
+                    assert injected_count == 0
+
+                    # 不存在的編號應回報可重試的 ElementNotFoundError
+                    with pytest.raises(ElementNotFoundError):
+                        await session.click("@e999")
+
+    # 6. 伺服器端總計收到 3 次造訪，全部都是全新訪客且無任何重複 visitor_id
+    assert len(tracking_server.visits) == 3
+    assert all(v["returning"] is False for v in tracking_server.visits)
+    assert all(v["cookie_header"] == "" for v in tracking_server.visits)
+    visitor_ids = {v["visitor_id"] for v in tracking_server.visits}
+    assert len(visitor_ids) == 3
+
+    # 7. 所有 Session 的獨立暫存目錄皆已強制清除
+    assert all(d is not None and not d.exists() for d in temp_dirs)
+
+
+@pytest.mark.asyncio
+async def test_camoufox_safe_fallback_and_strict_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """驗證當 Camoufox 無法匯入時：允許降級可安全切回標準 Firefox；停用降級則拋出明確錯誤。"""
+    import veilbrowser.engines.camoufox_engine as cfx_mod
+
+    def _raise_missing() -> Any:
+        raise EngineUnavailableError(
+            "模擬 Camoufox 不可用",
+            module="engines.camoufox_engine",
+            stage="import",
+        )
+
+    monkeypatch.setattr(cfx_mod, "_import_camoufox_symbols", _raise_missing)
+
+    strict_cfg = VeilConfig(
+        engine=EngineConfig(
+            backend=EngineBackend.CAMOUFOX,
+            fallback_to_standard=False,
+        )
+    )
+    strict_client = VeilBrowserClient(strict_cfg)
+    with pytest.raises(EngineUnavailableError):
+        await strict_client.start()
+
+    fallback_cfg = VeilConfig(
+        engine=EngineConfig(
+            backend=EngineBackend.CAMOUFOX,
+            fallback_to_standard=True,
+        )
+    )
+    async with VeilBrowserClient(fallback_cfg) as client:
+        async with client.new_fresh_session() as session:
+            assert session.backend_used == EngineBackend.FIREFOX.value
+
+
+@pytest.mark.asyncio
+async def test_camoufox_natural_device_and_fresh_visitor(
+    tracking_server: _TrackingTestServer,
+) -> None:
+    """真實 Camoufox 核心驗收：無 webdriver 自動化標記、balanced 不殘缺 API、每次全新訪客。"""
+    cfg = VeilConfig(
+        engine=EngineConfig(
+            backend=EngineBackend.CAMOUFOX,
+            fallback_to_standard=False,
+            headless=True,
+        ),
+        privacy=PrivacyConfig(
+            mode=PrivacyMode.BALANCED,
+            block_trackers=True,
+            tracker_rules_path="config/tracker_rules.txt",
+            bandwidth_saver=True,
+            enforce_webrtc_protection=True,
+        ),
+        proxy=ProxyConfig(mode=ProxyMode.DIRECT),
+    )
+
+    temp_dirs = []
+    async with VeilBrowserClient(cfg) as client:
+        for idx in range(2):
+            async with client.new_fresh_session() as session:
+                temp_dirs.append(session.temp_dir)
+                assert session.backend_used == EngineBackend.CAMOUFOX.value
+                snapshot = await session.goto(tracking_server.base_url, wait_until="load")
+
+                # 1. 核心自然度驗收：無自動化標記、balanced 模式下標準 API 完整不殘缺
+                webdriver_flag = await session.page.evaluate("() => navigator.webdriver")
+                assert webdriver_flag in (False, None)
+                rtc_type = await session.page.evaluate("() => typeof window.RTCPeerConnection")
+                assert rtc_type == "function"
+
+                # 2. 每次皆為全新訪客且無本地殘留
+                assert "prevLocal=NONE prevSession=NONE" in snapshot.text_summary
+                assert "returning=false" in snapshot.text_summary
+
+                # 3. 追蹤攔截與低 Token 語意壓縮皆正常運作
+                assert session.traffic_stats["blocked_trackers"] >= 1
+                assert snapshot.compression_ratio >= 0.85
+
+                if idx == 0:
+                    textbox = next(el for el in snapshot.elements if el.role == "textbox")
+                    button = next(el for el in snapshot.elements if el.role == "button")
+                    await session.fill(textbox.ref, "Camoufox驗證")
+                    await session.click(button.ref)
+                    after = await session.observe()
+                    assert "查詢結果：Camoufox驗證" in after.text_summary
+
+    assert len(tracking_server.visits) == 2
+    assert all(v["returning"] is False for v in tracking_server.visits)
+    assert len({v["visitor_id"] for v in tracking_server.visits}) == 2
+    assert all(d is not None and not d.exists() for d in temp_dirs)
+
+
+@pytest.mark.asyncio
+async def test_interactive_startpage_and_wait_until_closed() -> None:
+    """驗證人工直接開啟模式的離線起始頁載入與視窗關閉即自動退出銷毀機制。"""
+    import asyncio
+    from veilbrowser.ui.startpage import render_startpage_html
+
+    cfg = VeilConfig(
+        engine=EngineConfig(backend=EngineBackend.FIREFOX, headless=True),
+        privacy=PrivacyConfig(bandwidth_saver=False),
+    )
+    async with VeilBrowserClient(cfg) as client:
+        async with client.new_fresh_session() as session:
+            html = render_startpage_html(
+                session_id=session.session_id,
+                backend=session.backend_used,
+                viewport="1366x768",
+                locale="zh-TW",
+                timezone_id="Asia/Taipei",
+                proxy_display="direct",
+                tracker_rules_count=client.tracker_rule_count,
+                webrtc_protected=True,
+                bandwidth_saver=False,
+            )
+            await session.load_html(html)
+            snap = await session.observe()
+            assert "VeilBrowser" in snap.title
+            assert session.session_id in snap.text_summary
+
+            # 模擬使用者手動關掉分頁，確認 wait_until_closed 會立刻解除阻塞
+            waiter = asyncio.create_task(session.wait_until_closed())
+            await asyncio.sleep(0.1)
+            await session.page.close()
+            await asyncio.wait_for(waiter, timeout=5.0)
+            temp_dir = session.temp_dir
+
+        assert temp_dir is not None and not temp_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_feedback_collector_captures_http_and_console_errors(
+    tracking_server: _TrackingTestServer,
+    tmp_path: Any,
+) -> None:
+    """驗證即時診斷系統能捕獲網站 HTTP 403 JSON 錯誤與 Console 錯誤並正確遮罩機密。"""
+    import json
+
+    cfg = VeilConfig(
+        engine=EngineConfig(backend=EngineBackend.FIREFOX, headless=True),
+        privacy=PrivacyConfig(mode=PrivacyMode.BALANCED, bandwidth_saver=False),
+    )
+    async with VeilBrowserClient(cfg) as client:
+        async with client.new_fresh_session() as session:
+            await session.goto(tracking_server.base_url, wait_until="load")
+            # 觸發模擬後端 403 API、HTTP 200 業務錯誤 JSON、前端 console.error 與頁內 alert 紅字
+            await session.page.evaluate(
+                """async () => {
+                    await fetch('/api/fail-check?token=TOP_SECRET_ABC');
+                    await fetch('/api/soft-error');
+                    console.error('mock frontend register error');
+                    const box = document.createElement('div');
+                    box.setAttribute('role', 'alert');
+                    box.textContent = '發生錯誤，請稍後再試';
+                    document.body.appendChild(box);
+                }"""
+            )
+            manual_snap = await session.record_feedback("按註冊送出跳出發生錯誤")
+            report = await session.get_feedback_report()
+            saved = await session.save_feedback_report(tmp_path)
+
+            assert saved.exists()
+            parsed = json.loads(saved.read_text(encoding="utf-8"))
+            kinds = {ev["kind"] for ev in parsed["events"]}
+            assert "http_error" in kinds
+            assert "api_business_error" in kinds
+            assert "console_error" in kinds
+            assert "manual_feedback" in kinds
+
+            http_ev = next(ev for ev in parsed["events"] if ev["kind"] == "http_error")
+            assert http_ev["status"] == 403
+            assert "TOP_SECRET_ABC" not in http_ev["url"]
+            assert "SHOULD_MASK" not in http_ev["detail"]
+            assert "mock_register_error" in http_ev["detail"]
+
+            biz_ev = next(ev for ev in parsed["events"] if ev["kind"] == "api_business_error")
+            assert biz_ev["status"] == 200
+            assert "soft_register_error" in biz_ev["detail"]
+            assert "MASK_ME" not in biz_ev["detail"]
+
+            assert "發生錯誤，請稍後再試" in manual_snap["ui_alerts"]
+            assert len(manual_snap["recent_api_calls"]) >= 2
+            assert report["total_feedback_events"] >= 4
+
+
+@pytest.mark.asyncio
+async def test_persistent_profile_remembers_state_and_isolates_across_profiles(
+    tracking_server: _TrackingTestServer,
+    tmp_path: Any,
+) -> None:
+    """驗證具名持久空間：同空間重開會記住 Cookie/LocalStorage，不同空間之間 100% 物理隔離。"""
+    cfg = VeilConfig(
+        engine=EngineConfig(backend=EngineBackend.FIREFOX, headless=True),
+        privacy=PrivacyConfig(mode=PrivacyMode.BALANCED, bandwidth_saver=False),
+    )
+    async with VeilBrowserClient(cfg) as client:
+        # 1. 首次開啟 daily 空間（新訪客，並寫入 Cookie 與 localStorage）
+        async with client.open_profile_session("daily", profiles_dir=tmp_path) as s1:
+            assert s1.profile_name == "daily"
+            assert s1.temp_dir is None
+            snap1 = await s1.goto(tracking_server.base_url, wait_until="load")
+            assert "returning=false" in snap1.text_summary
+            assert "prevLocal=NONE" in snap1.text_summary
+
+        # 2. 第二次重開同一個 daily 空間：應該記住上次的 Cookie 與 localStorage！
+        async with client.open_profile_session("daily", profiles_dir=tmp_path) as s2:
+            snap2 = await s2.goto(tracking_server.base_url, wait_until="load")
+            assert "returning=true" in snap2.text_summary
+            assert "prevLocal=NONE" not in snap2.text_summary
+
+        # 3. 開啟另一個獨立空間 work：必須完全隔離、看不到 daily 的任何紀錄！
+        async with client.open_profile_session("work", profiles_dir=tmp_path) as s3:
+            snap3 = await s3.goto(tracking_server.base_url, wait_until="load")
+            assert "returning=false" in snap3.text_summary
+            assert "prevLocal=NONE" in snap3.text_summary

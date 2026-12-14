@@ -1,0 +1,60 @@
+# VeilBrowser default configuration
+# Supports ${ENV_VAR:-default} expansion from .env or environment variables.
+
+engine:
+  # Primary backend: "camoufox" (optional), fallback: "firefox" or "chromium"
+  backend: "camoufox"
+  fallback_to_standard: true
+  headless: true
+  navigation_timeout_ms: 30000
+  action_timeout_ms: 10000
+
+privacy:
+  # "balanced": temporary non-private profile wiped on close, keeps standard APIs
+  # "strict":   disables WebRTC, Service Workers, prefetching, and beacons
+  mode: "balanced"
+  ephemeral_storage: true
+  block_trackers: true
+  tracker_rules_path: "config/tracker_rules.txt"
+  allowlist_domains: []
+  log_blocked: false
+  bandwidth_saver: true
+  blocked_resource_types:
+    - "media"
+    - "font"
+    - "image"
+  enforce_webrtc_protection: true
+  # "match_host" | "random_common" | "fixed_standard"
+  profile_strategy: "match_host"
+  locale: null
+  timezone_id: null
+
+proxy:
+  # direct | gateway | pool | warp | tor
+  mode: "${VEIL_PROXY_MODE:-direct}"
+  health_check_on_acquire: true
+  health_check_timeout_sec: 5.0
+  enforce_remote_dns: true
+  dedup_recent_ips: true
+  ip_history_path: "logs/ip_history.json"
+  ip_cooldown_hours: 24.0
+  max_unique_ip_attempts: 3
+  pool_endpoints:
+    - "${VEIL_PROXY_POOL}"
+  tor:
+    socks_host: "127.0.0.1"
+    socks_port: 9050
+    fallback_socks_ports: [9050, 9150]
+    control_host: "127.0.0.1"
+    control_port: 9051
+    control_password: "${VEIL_TOR_CONTROL_PASSWORD}"
+    rotate_circuit_per_session: true
+  warp:
+    socks_host: "127.0.0.1"
+    socks_port: "${VEIL_WARP_PORT:-40000}"
+  gateway_url_template: "${VEIL_PROXY_GATEWAY}"
+
+semantic:
+  max_interactive_elements: 120
+  max_text_chars: 6000
+  zero_dom_pollution: true
