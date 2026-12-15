@@ -663,3 +663,87 @@ async def test_phase_b_json_capture_wait_for_response_and_429_alert() -> None:
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_real_browser_proxy_pool_rotation_and_failover() -> None:
+    """實機 Firefox 驗收：真實瀏覽器流量穿過本機雙 Proxy 輪替，且節點掛掉時自動故障轉移。"""
+    from veilbrowser.config import ProxyConfig, ProxyMode
+
+    def _start_mock_http_proxy(exit_name: str, exit_ip: str) -> tuple[HTTPServer, int, list[str]]:
+        hits: list[str] = []
+
+        class ProxyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                hits.append(self.path)
+                html = (
+                    f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                    f"<title>{exit_name}</title></head>"
+                    f"<body><h1>EXIT={exit_name}</h1><p>IP={exit_ip}</p>"
+                    f"<p>PATH={self.path}</p></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+        server = HTTPServer(("127.0.0.1", 0), ProxyHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, port, hits
+
+    proxy_a, port_a, hits_a = _start_mock_http_proxy("Proxy-A", "203.0.113.10")
+    proxy_b, port_b, hits_b = _start_mock_http_proxy("Proxy-B", "198.51.100.20")
+    proxy_a_closed = False
+
+    cfg = VeilConfig(
+        engine=EngineConfig(backend=EngineBackend.FIREFOX, headless=True),
+        privacy=PrivacyConfig(bandwidth_saver=False, block_trackers=False),
+        proxy=ProxyConfig(
+            mode=ProxyMode.POOL,
+            pool_endpoints=[
+                f"http://127.0.0.1:{port_a}",
+                f"http://127.0.0.1:{port_b}",
+            ],
+            health_check_on_acquire=True,
+            health_check_timeout_sec=1.5,
+            dedup_recent_ips=False,
+        ),
+    )
+
+    try:
+        async with VeilBrowserClient(cfg) as client:
+            # Session 1：流量必須真實穿過 Proxy-A
+            async with client.new_fresh_session() as s1:
+                snap1 = await s1.goto("http://veil-proxy-check.test/session1", wait_until="load")
+                assert "EXIT=Proxy-A" in snap1.text_summary
+                assert "IP=203.0.113.10" in snap1.text_summary
+                assert len(hits_a) >= 1
+
+            # Session 2：自動輪替改走 Proxy-B
+            async with client.new_fresh_session() as s2:
+                snap2 = await s2.goto("http://veil-proxy-check.test/session2", wait_until="load")
+                assert "EXIT=Proxy-B" in snap2.text_summary
+                assert "IP=198.51.100.20" in snap2.text_summary
+                assert len(hits_b) >= 1
+
+            # 模擬 Proxy-A 斷線：Session 3 應自動健檢跳過壞點，無縫故障轉移到 Proxy-B
+            proxy_a.shutdown()
+            proxy_a.server_close()
+            proxy_a_closed = True
+
+            async with client.new_fresh_session() as s3:
+                snap3 = await s3.goto("http://veil-proxy-check.test/session3", wait_until="load")
+                assert "EXIT=Proxy-B" in snap3.text_summary
+                assert "IP=198.51.100.20" in snap3.text_summary
+    finally:
+        if not proxy_a_closed:
+            proxy_a.shutdown()
+            proxy_a.server_close()
+        proxy_b.shutdown()
+        proxy_b.server_close()

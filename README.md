@@ -72,14 +72,45 @@ Copy `.env.example` to `.env` and set `VEIL_PROXY_MODE`:
 
 - `direct` — no proxy (default)
 - `gateway` — rotating residential/ISP proxy template using `{session_id}`
-- `pool` — comma-separated list of HTTP/SOCKS5 endpoints with health checks and cooldowns
+- `pool` — comma-separated list of HTTP/SOCKS5 endpoints with TCP health checks, round-robin rotation, and bad-node cooldowns
 - `warp` — local Cloudflare WARP proxy (`127.0.0.1:40000`)
 - `tor` — local Tor SOCKS5 (`9050` or Tor Browser `9150`) with `SIGNAL NEWNYM`
 
-Verify isolation before launching:
+Common `.env` recipes:
+
+```dotenv
+# Option 1: Free local Cloudflare WARP proxy (run `warp-cli mode proxy && warp-cli connect` first)
+VEIL_PROXY_MODE=warp
+VEIL_WARP_PORT=40000
+
+# Option 2: Rotating residential/ISP gateway (each fresh session gets a unique {session_id})
+VEIL_PROXY_MODE=gateway
+VEIL_PROXY_GATEWAY=http://user-session-{session_id}:pass@proxy.example.com:8000
+
+# Option 3: Multi-endpoint pool with automatic rotation and failover
+VEIL_PROXY_MODE=pool
+VEIL_PROXY_POOL=socks5h://203.0.113.10:1080,socks5h://198.51.100.20:1080
+```
+
+Verify direct vs. exit IP isolation before launching:
 
 ```bash
-veilbrowser proxy check
+veilbrowser proxy check --json
+```
+
+Example output (RFC 5737 documentation IPs):
+
+```json
+{
+  "mode": "gateway",
+  "ok": true,
+  "endpoint": "http://***:***@proxy.example.com:8000",
+  "direct_ip": { "ip": "192.0.2.5", "country": "TW", "city": "Taipei", "latency_ms": 48.2 },
+  "exit_ip": { "ip": "203.0.113.42", "country": "JP", "city": "Tokyo", "timezone": "Asia/Tokyo", "latency_ms": 132.5 },
+  "ip_changed": true,
+  "recently_used": false,
+  "history_count": 3
+}
 ```
 
 When using a metered proxy, pass `--proxy-saver` to drop images/media while keeping JS, CSS, and fonts intact.
