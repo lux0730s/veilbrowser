@@ -747,3 +747,106 @@ async def test_real_browser_proxy_pool_rotation_and_failover() -> None:
             proxy_a.server_close()
         proxy_b.shutdown()
         proxy_b.server_close()
+
+
+@pytest.mark.asyncio
+async def test_v021_isolated_download_upload_screenshot_and_cleanup(tmp_path: Any) -> None:
+    """實機 Firefox 驗收：隔離下載（關窗全毀）、檔案上傳（set_input_files）、按需 JPEG 截圖備援。"""
+    import asyncio
+    import base64
+    from pathlib import Path
+
+    page_html = """<!DOCTYPE html>
+<html lang="zh-TW">
+<head><meta charset="utf-8"><title>檔案與截圖測試頁</title></head>
+<body>
+  <h1>工作流檔案驗收</h1>
+  <a href="/download" download="challenge.csv">下載報表</a>
+  <label for="up">上傳檔案</label>
+  <input id="up" aria-label="上傳檔案" type="file" onchange="document.getElementById('upout').textContent='已上傳：'+this.files[0].name" />
+  <div id="upout">尚未上傳</div>
+</body>
+</html>""".encode("utf-8")
+
+    csv_bytes = b"First Name,Last Name\nJensen,Huang\n"
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/download"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header(
+                    "Content-Disposition", 'attachment; filename="../../challenge.csv"'
+                )
+                self.send_header("Content-Length", str(len(csv_bytes)))
+                self.end_headers()
+                self.wfile.write(csv_bytes)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(page_html)))
+                self.end_headers()
+                self.wfile.write(page_html)
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base_url = f"http://127.0.0.1:{port}"
+
+    sample_file = Path(tmp_path) / "invoice_demo.txt"
+    sample_file.write_text("demo invoice payload", encoding="utf-8")
+
+    cfg = VeilConfig(
+        engine=EngineConfig(backend=EngineBackend.FIREFOX, headless=True),
+        privacy=PrivacyConfig(bandwidth_saver=False, allow_downloads=True),
+    )
+
+    dl_path: Path | None = None
+    shot_path: Path | None = None
+    try:
+        async with VeilBrowserClient(cfg) as client:
+            async with client.new_fresh_session() as session:
+                snap = await session.goto(base_url, wait_until="load")
+                dl_link = next(e for e in snap.elements if "下載報表" in e.name)
+
+                # 1. 測試隔離下載（含 ../../ 路徑穿越檔名清洗）
+                wait_dl = asyncio.create_task(session.wait_for_download(timeout_ms=8000))
+                await asyncio.sleep(0.05)
+                await session.click(dl_link.ref)
+                dl_rec = await wait_dl
+                assert dl_rec["ok"] is True
+                assert dl_rec["filename"] == "challenge.csv"
+                dl_path = Path(dl_rec["path"])
+                assert dl_path.is_file()
+                assert dl_path.read_bytes() == csv_bytes
+                assert session.temp_dir is not None
+                assert dl_path.is_relative_to(session.temp_dir)
+
+                # 2. 測試檔案上傳
+                file_el = next(e for e in snap.elements if "上傳檔案" in e.name)
+                up_res = await session.upload_file(file_el.ref, sample_file)
+                assert up_res.ok is True
+                snap_up = await session.observe()
+                assert "已上傳：invoice_demo.txt" in snap_up.text_summary
+
+                # 3. 測試按需 JPEG 截圖備援（含 MCP base64 輸出）
+                shot = await session.screenshot(include_base64=True)
+                assert shot["ok"] is True
+                assert shot["mime_type"] == "image/jpeg"
+                assert shot["bytes"] > 500
+                shot_path = Path(shot["path"])
+                assert shot_path.is_file()
+                assert shot_path.is_relative_to(session.temp_dir)
+                decoded = base64.b64decode(shot["base64"])
+                assert decoded.startswith(b"\xff\xd8")
+
+            # 4. 離開 session 後，下載檔與截圖必須隨 temp_dir 一併物理全毀！
+            assert dl_path is not None and not dl_path.exists()
+            assert shot_path is not None and not shot_path.exists()
+    finally:
+        srv.shutdown()
+        srv.server_close()

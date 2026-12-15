@@ -120,6 +120,9 @@ class PrivacyConfig(BaseModel):
         default_factory=lambda: ["media", "font", "image"]
     )
     enforce_webrtc_protection: bool = Field(default=True)
+    allow_downloads: bool = Field(default=False)
+    max_download_mb: int = Field(default=50, ge=1, le=500)
+    allowed_upload_dirs: List[str] = Field(default_factory=list)
     profile_strategy: ProfileStrategy = Field(default=ProfileStrategy.MATCH_HOST)
     locale: Optional[str] = Field(default=None)
     timezone_id: Optional[str] = Field(default=None)

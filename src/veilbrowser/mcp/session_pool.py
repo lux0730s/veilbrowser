@@ -80,6 +80,8 @@ class McpSessionPool:
         expired_ids: List[str] = []
         async with self._lock:
             for sid, entry in list(self._entries.items()):
+                if bool(getattr(entry.session, "in_handoff", False)):
+                    continue
                 if (now - entry.last_active_at) >= self._idle_timeout_sec:
                     expired_ids.append(sid)
 
@@ -95,6 +97,7 @@ class McpSessionPool:
         bandwidth_saver: Optional[bool] = None,
         no_adblock: bool = False,
         strict_mode: bool = False,
+        allow_downloads: Optional[bool] = None,
     ) -> EphemeralSession:
         """開啟一個全新無痕訪客會話並納入池中管理（鎖內預佔位防並發超開）。"""
         await self.reap_idle_sessions()
@@ -121,6 +124,8 @@ class McpSessionPool:
             cfg.privacy.block_trackers = False
         if strict_mode:
             cfg.privacy.mode = PrivacyMode.STRICT
+        if allow_downloads is not None:
+            cfg.privacy.allow_downloads = bool(allow_downloads)
 
         client = self._client_factory(cfg)
         try:

@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
+import re
 import secrets
+import sys
+import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from veilbrowser.config.models import VeilConfig
 from veilbrowser.core.exceptions import (
+    FatalError,
     NavigationTimeoutError,
     SecurityViolationError,
 )
@@ -27,6 +33,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ALLOWED_NAVIGATION_SCHEMES = frozenset({"http", "https", "about"})
+_UNSAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]+')
+
+
+def sanitize_download_filename(suggested: str) -> str:
+    """剝離路徑穿越與非法字元，確保下載檔名只能落在 session 隔離暫存資料夾內。"""
+    base = Path(str(suggested or "").replace("\\", "/")).name
+    cleaned = _UNSAFE_FILENAME_RE.sub("_", base).strip()
+    cleaned = re.sub(r"^(?:[._\s]+)", "", cleaned)
+    if not cleaned or cleaned in (".", ".."):
+        return f"download_{secrets.token_hex(4)}.bin"
+    return cleaned[:120]
 
 
 class EphemeralSession:
@@ -47,6 +64,12 @@ class EphemeralSession:
         self._active_page: Any = handle.page
         self._prev_snapshot: Optional[PageSnapshot] = None
         self._last_snapshot: Optional[PageSnapshot] = None
+        self._downloads: List[Dict[str, Any]] = []
+        self._download_tasks: List[asyncio.Task[Any]] = []
+        self._download_waiters: List[asyncio.Future[Dict[str, Any]]] = []
+        self._attached_download_pages: set[int] = set()
+        self._screenshot_counter: int = 0
+        self._in_handoff: bool = False
         self._feedback = FeedbackCollector(
             session_id=handle.session_id,
             backend=handle.backend_used.value,
@@ -56,10 +79,91 @@ class EphemeralSession:
             self._feedback.attach_to_context(handle.context)
             if hasattr(handle.context, "on"):
                 handle.context.on("page", self._on_new_page)
+            if self._config.privacy.allow_downloads:
+                for p in self._get_open_pages():
+                    self._attach_download_listener(p)
+
+    def _attach_download_listener(self, page: Any) -> None:
+        if page is None or not hasattr(page, "on"):
+            return
+        pid = id(page)
+        if pid in self._attached_download_pages:
+            return
+        self._attached_download_pages.add(pid)
+        page.on("download", self._on_download)
+
+    def _on_download(self, download: Any) -> None:
+        task = asyncio.create_task(self._save_download(download))
+        self._download_tasks.append(task)
+        task.add_done_callback(
+            lambda t: self._download_tasks.remove(t)
+            if t in self._download_tasks
+            else None
+        )
+
+    async def _save_download(self, download: Any) -> None:
+        """將瀏覽器下載隔離存至該 session 暫存目錄，超限即刪並通知等待者。"""
+        base_root = self._handle.temp_dir or (
+            Path(tempfile.gettempdir()) / f"veil_dl_{self.session_id}"
+        )
+        dl_dir = base_root / "downloads"
+        dl_dir.mkdir(parents=True, exist_ok=True)
+
+        safe_name = sanitize_download_filename(
+            str(getattr(download, "suggested_filename", "") or "")
+        )
+        target = dl_dir / safe_name
+        if target.exists():
+            stem, suf = target.stem, target.suffix
+            target = dl_dir / f"{stem}_{secrets.token_hex(3)}{suf}"
+
+        max_bytes = self._config.privacy.max_download_mb * 1024 * 1024
+        url = sanitize_url(str(getattr(download, "url", "") or ""))
+        try:
+            await download.save_as(str(target))
+            size = target.stat().st_size if target.exists() else 0
+            if size > max_bytes:
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+                record: Dict[str, Any] = {
+                    "ok": False,
+                    "filename": safe_name,
+                    "path": None,
+                    "bytes": size,
+                    "url": url,
+                    "error": f"下載檔案超過大小上限（{self._config.privacy.max_download_mb} MB），已安全刪除",
+                }
+            else:
+                record = {
+                    "ok": True,
+                    "filename": target.name,
+                    "path": str(target),
+                    "bytes": size,
+                    "url": url,
+                }
+        except Exception as exc:  # noqa: BLE001
+            record = {
+                "ok": False,
+                "filename": safe_name,
+                "path": None,
+                "bytes": 0,
+                "url": url,
+                "error": str(exc),
+            }
+
+        self._downloads.append(record)
+        for fut in list(self._download_waiters):
+            if not fut.done():
+                fut.set_result(record)
+        self._download_waiters.clear()
 
     def _on_new_page(self, new_page: Any) -> None:
-        """當點擊 target=_blank 或彈出新分頁時，自動切換活躍分頁並套用逾時設定。"""
+        """當點擊 target=_blank 或彈出新分頁時，自動切換活躍分頁並套用逾時與下載監聽。"""
         self._active_page = new_page
+        if self._config.privacy.allow_downloads:
+            self._attach_download_listener(new_page)
         try:
             if hasattr(new_page, "set_default_navigation_timeout"):
                 new_page.set_default_navigation_timeout(
@@ -103,6 +207,11 @@ class EphemeralSession:
     @property
     def last_snapshot(self) -> Optional[PageSnapshot]:
         return self._last_snapshot
+
+    @property
+    def in_handoff(self) -> bool:
+        """目前是否正掛起等待真人接手操作（避免 MCP 閒置回收誤殺進行中的接手視窗）。"""
+        return self._in_handoff
 
     @property
     def traffic_stats(self) -> Dict[str, Any]:
@@ -458,6 +567,167 @@ class EphemeralSession:
             ref,
             option,
             timeout_ms=self._config.engine.action_timeout_ms,
+        )
+
+    async def upload_file(self, ref: str, file_path: str | Path) -> ActionResult:
+        """安全驗證後上傳檔案至語意編號對應之 <input type=file> 元件。"""
+        snapshot = await self._ensure_snapshot()
+        return await self._action_executor.upload_file(
+            self._get_active_page(),
+            snapshot,
+            ref,
+            file_path,
+            allowed_dirs=self._config.privacy.allowed_upload_dirs,
+            timeout_ms=self._config.engine.action_timeout_ms,
+        )
+
+    async def list_downloads(self) -> List[Dict[str, Any]]:
+        """列出本次會話於隔離暫存目錄收到的所有下載檔案（關窗即一併銷毀）。"""
+        if self._download_tasks:
+            await asyncio.wait(list(self._download_tasks), timeout=5.0)
+        return list(self._downloads)
+
+    async def wait_for_download(self, *, timeout_ms: int = 15000) -> Dict[str, Any]:
+        """等待下一個瀏覽器下載完成並回傳隔離暫存檔案路徑。"""
+        if not self._config.privacy.allow_downloads:
+            raise FatalError(
+                "此會話未啟用下載（請在 veil_new_session 設 allow_downloads=true 或設定 privacy.allow_downloads=true）",
+                module="core.session",
+                stage="wait_for_download",
+            )
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[Dict[str, Any]] = loop.create_future()
+        self._download_waiters.append(fut)
+        try:
+            return await asyncio.wait_for(fut, timeout=max(1.0, timeout_ms / 1000.0))
+        except asyncio.TimeoutError as exc:
+            raise NavigationTimeoutError(
+                f"等待下載完成逾時（{timeout_ms}ms）",
+                module="core.session",
+                stage="wait_for_download",
+                context={"session_id": self.session_id},
+                cause=exc,
+            ) from exc
+        finally:
+            if fut in self._download_waiters:
+                self._download_waiters.remove(fut)
+
+    async def screenshot(
+        self,
+        *,
+        full_page: bool = False,
+        image_type: str = "jpeg",
+        quality: int = 75,
+        include_base64: bool = False,
+    ) -> Dict[str, Any]:
+        """按需截圖視覺備援（存於 session 隔離暫存夾，關窗自動刪除；預設 JPEG 省流量）。"""
+        active_page = self._get_active_page()
+        base_root = self._handle.temp_dir or (
+            Path(tempfile.gettempdir()) / f"veil_shots_{self.session_id}"
+        )
+        shots_dir = base_root / "screenshots"
+        shots_dir.mkdir(parents=True, exist_ok=True)
+
+        fmt = "png" if image_type.lower() == "png" else "jpeg"
+        ext = "png" if fmt == "png" else "jpg"
+        self._screenshot_counter += 1
+        out_path = shots_dir / f"shot_{self._screenshot_counter:03d}.{ext}"
+
+        shot_kwargs: Dict[str, Any] = {
+            "path": str(out_path),
+            "type": fmt,
+            "full_page": bool(full_page),
+        }
+        if fmt == "jpeg":
+            shot_kwargs["quality"] = max(20, min(95, int(quality)))
+
+        raw_bytes = await active_page.screenshot(**shot_kwargs)
+        result: Dict[str, Any] = {
+            "ok": True,
+            "path": str(out_path),
+            "mime_type": f"image/{fmt}",
+            "bytes": len(raw_bytes),
+            "url": sanitize_url(str(getattr(active_page, "url", ""))),
+        }
+        if include_base64:
+            result["base64"] = base64.b64encode(raw_bytes).decode("ascii")
+        return result
+
+    async def handoff_to_human(
+        self,
+        *,
+        reason: str,
+        wait_for_url_contains: Optional[str] = None,
+        wait_for_text: Optional[str] = None,
+        timeout_sec: float = 180.0,
+    ) -> PageSnapshot:
+        """暫停自動化並將可見視窗交給真人接手（如登入／2FA／驗證碼／付款），完成後自動交回最新快照。"""
+        if self._config.engine.headless:
+            raise FatalError(
+                "目前為無頭模式（headless=true），真人無法看到或操作瀏覽器視窗；請以 headless=false 開啟會話再呼叫真人接手",
+                module="core.session",
+                stage="handoff_to_human",
+            )
+        url_needle = (wait_for_url_contains or "").strip().lower()
+        text_needle = (wait_for_text or "").strip()
+        if not url_needle and not text_needle:
+            raise FatalError(
+                "請至少提供一個接手完成條件：wait_for_url_contains 或 wait_for_text",
+                module="core.session",
+                stage="handoff_to_human",
+            )
+
+        clamped_timeout = max(5.0, min(600.0, float(timeout_sec)))
+        active_page = self._get_active_page()
+        try:
+            if hasattr(active_page, "bring_to_front"):
+                await active_page.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+
+        print(
+            f"[VeilBrowser 真人接手] {reason}（最長等待 {int(clamped_timeout)} 秒，"
+            f"完成條件：url={url_needle or '-'} / text={text_needle or '-'}）",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        deadline = time.monotonic() + clamped_timeout
+        self._in_handoff = True
+        try:
+            while time.monotonic() < deadline:
+                open_pages = self._get_open_pages()
+                if not open_pages:
+                    raise FatalError(
+                        "真人接手期間瀏覽器視窗已全部關閉，無法繼續自動化",
+                        module="core.session",
+                        stage="handoff_to_human",
+                    )
+                active_page = self._get_active_page()
+                url_ok = (not url_needle) or (
+                    url_needle in str(getattr(active_page, "url", "")).lower()
+                )
+                text_ok = not text_needle
+                if text_needle and url_ok:
+                    try:
+                        text_ok = await active_page.get_by_text(text_needle).first.is_visible()
+                    except Exception:  # noqa: BLE001
+                        text_ok = False
+                if url_ok and text_ok:
+                    return await self.observe()
+                await asyncio.sleep(0.35)
+        finally:
+            self._in_handoff = False
+
+        raise NavigationTimeoutError(
+            f"等待真人接手逾時（{int(clamped_timeout)} 秒）：{reason}",
+            module="core.session",
+            stage="handoff_to_human",
+            context={
+                "session_id": self.session_id,
+                "wait_for_url_contains": url_needle,
+                "wait_for_text": text_needle[:60],
+            },
         )
 
     async def press(self, key: str) -> ActionResult:

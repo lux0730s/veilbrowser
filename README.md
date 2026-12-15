@@ -1,5 +1,9 @@
 # VeilBrowser
 
+[![CI](https://github.com/lux0730s/veilbrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/lux0730s/veilbrowser/actions/workflows/ci.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
 A local-first browser runtime built around two practical constraints:
 
 1. **Fresh-visitor isolation without broken browser APIs** — each session runs in a disposable temporary profile (wiped on exit) with optional C++-level fingerprint consistency via [Camoufox](https://github.com/daijro/camoufox) and per-session proxy routing.
@@ -141,7 +145,7 @@ Start the stdio JSON-RPC 2.0 server:
 veilbrowser mcp --max-sessions 5 --idle-timeout 300
 ```
 
-See [docs/mcp.md](docs/mcp.md) for client configuration examples (Claude Desktop, Cursor, generic stdio clients) and the 9 exposed tools (including `diff=true` incremental snapshots, `list_tabs`/`tab_index`, native `<select>` via `select=true`, `wait_for_response_url`, background JSON API capture, and HTTP 429 rate-limit banners).
+See [docs/mcp.md](docs/mcp.md) for client configuration examples (Claude Desktop, Cursor, generic stdio clients) and the 10 exposed tools (including `diff=true` incremental snapshots, `list_tabs`/`tab_index`, native `<select>` via `select=true`, isolated downloads, secure file upload, on-demand JPEG screenshot fallback, `wait_for_response_url`, background JSON API capture, HTTP 429 rate-limit banners, and `veil_handoff_human` for interactive human handoff).
 
 ## Snapshot compression benchmark
 

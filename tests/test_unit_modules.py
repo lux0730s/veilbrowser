@@ -1140,3 +1140,107 @@ def test_parse_aria_snapshot_infers_nearby_label_hints_for_unlabeled_inputs() ->
     assert by_ref["@e5"].hint == 'near="Email"'
     assert by_ref["@e6"].role == "combobox"
     assert by_ref["@e6"].hint == 'near="Phone Number"'
+
+
+def test_upload_security_guard_blocks_secrets_and_enforces_allowlist(tmp_path: Path) -> None:
+    from veilbrowser.semantic.actions import validate_upload_path
+
+    for secret_name in (".env", ".env.local", "id_rsa", "server.pem", "api.key", "credentials.json"):
+        p = tmp_path / secret_name
+        p.write_text("secret", encoding="utf-8")
+        with pytest.raises(SecurityViolationError):
+            validate_upload_path(p)
+
+    allowed_dir = tmp_path / "allowed"
+    allowed_dir.mkdir()
+    ok_file = allowed_dir / "report.csv"
+    ok_file.write_text("col1,col2\n1,2\n", encoding="utf-8")
+    assert validate_upload_path(ok_file, allowed_dirs=[str(allowed_dir)]) == ok_file.resolve()
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("nope", encoding="utf-8")
+    with pytest.raises(SecurityViolationError):
+        validate_upload_path(outside, allowed_dirs=[str(allowed_dir)])
+
+
+def test_download_filename_sanitizer_strips_traversal() -> None:
+    from veilbrowser.core.session import sanitize_download_filename
+
+    assert sanitize_download_filename("../../evil.exe") == "evil.exe"
+    assert sanitize_download_filename(r"..\..\secret.csv") == "secret.csv"
+    fallback = sanitize_download_filename("..")
+    assert fallback.startswith("download_") and fallback.endswith(".bin")
+
+
+@pytest.mark.asyncio
+async def test_handoff_to_human_rejects_headless_mode() -> None:
+    from veilbrowser.config.models import EngineConfig
+    from veilbrowser.core.session import EphemeralSession
+    from veilbrowser.engines.base import EphemeralHandle
+    from veilbrowser.semantic.actions import SemanticActionExecutor
+    from veilbrowser.semantic.snapshotter import SemanticSnapshotter
+
+    class _FakeCtx:
+        pages: list[object] = []
+
+        def on(self, *_a: object, **_kw: object) -> None:
+            return None
+
+    cfg = VeilConfig(engine=EngineConfig(headless=True))
+    handle = EphemeralHandle(
+        session_id="handoff_headless",
+        backend_used=EngineBackend.FIREFOX,
+        page=object(),
+        context=_FakeCtx(),
+        profile=DeviceProfileGenerator(PrivacyConfig()).generate(),
+        proxy=None,
+        interceptor=PrivacyInterceptor(PrivacyConfig(), matcher=TrackerRuleMatcher([])),
+    )
+    session = EphemeralSession(
+        handle=handle,
+        config=cfg,
+        snapshotter=SemanticSnapshotter(cfg.semantic),
+        action_executor=SemanticActionExecutor(),
+    )
+    with pytest.raises(FatalError):
+        await session.handoff_to_human(reason="請登入", wait_for_text="完成")
+
+
+@pytest.mark.asyncio
+async def test_mcp_pool_does_not_reap_session_during_human_handoff() -> None:
+    from types import SimpleNamespace
+    from veilbrowser.mcp.session_pool import McpSessionPool
+
+    fake_sess = SimpleNamespace(session_id="sess_handoff", in_handoff=True)
+
+    class _CM:
+        async def __aenter__(self) -> object:
+            return fake_sess
+
+        async def __aexit__(self, *_a: object) -> None:
+            return None
+
+    class _Client:
+        def __init__(self, _cfg: VeilConfig) -> None:
+            pass
+
+        async def start(self) -> None:
+            return None
+
+        def new_fresh_session(self) -> _CM:
+            return _CM()
+
+        async def close(self) -> None:
+            return None
+
+    pool = McpSessionPool(VeilConfig(), max_sessions=2, idle_timeout_sec=10.0, client_factory=_Client)
+    await pool.create_session()
+    pool._entries["sess_handoff"].last_active_at -= 999.0
+    reaped = await pool.reap_idle_sessions()
+    assert reaped == []
+    assert pool.active_count == 1
+
+    fake_sess.in_handoff = False
+    reaped2 = await pool.reap_idle_sessions()
+    assert reaped2 == ["sess_handoff"]
+    assert pool.active_count == 0

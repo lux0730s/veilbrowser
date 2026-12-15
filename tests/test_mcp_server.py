@@ -43,9 +43,17 @@ async def test_mcp_protocol_handshake_and_error_handling() -> None:
         )
         assert list_resp is not None
         tools = list_resp["result"]["tools"]
-        assert len(tools) == len(TOOL_DEFINITIONS) == 9
+        assert len(tools) == len(TOOL_DEFINITIONS) == 10
         names = {t["name"] for t in tools}
-        assert {"veil_new_session", "veil_goto", "veil_click", "veil_fill", "veil_get_feedback", "veil_close_session"}.issubset(names)
+        assert {
+            "veil_new_session",
+            "veil_goto",
+            "veil_click",
+            "veil_fill",
+            "veil_get_feedback",
+            "veil_handoff_human",
+            "veil_close_session",
+        }.issubset(names)
 
         # 不存在的方法應回標準 JSON-RPC -32601
         bad_method = await server.handle_message(

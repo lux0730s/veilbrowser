@@ -2,10 +2,103 @@
 
 from __future__ import annotations
 
-from typing import Any
+from pathlib import Path
+from typing import Any, Sequence
 
-from veilbrowser.core.exceptions import ElementNotFoundError
+from veilbrowser.core.exceptions import (
+    ElementNotFoundError,
+    FatalError,
+    SecurityViolationError,
+)
 from veilbrowser.semantic.models import ActionResult, PageSnapshot, SemanticElement
+
+_SENSITIVE_UPLOAD_EXACT = frozenset(
+    {
+        ".env",
+        "id_rsa",
+        "id_ed25519",
+        "id_dsa",
+        "id_ecdsa",
+        ".netrc",
+        "_netrc",
+        "credentials.json",
+        "secrets.json",
+        ".npmrc",
+        ".pypirc",
+        "passwd",
+        "shadow",
+    }
+)
+
+_SENSITIVE_UPLOAD_SUFFIXES = frozenset(
+    {
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".kdbx",
+        ".ppk",
+    }
+)
+
+
+def validate_upload_path(
+    file_path: str | Path,
+    *,
+    allowed_dirs: Sequence[str] = (),
+) -> Path:
+    """驗證上傳檔案存在、不屬於常見機密憑證，且符合選填白名單目錄限制。"""
+    raw = str(file_path).strip()
+    if not raw:
+        raise FatalError(
+            "上傳檔案路徑不得為空",
+            module="semantic.actions",
+            stage="validate_upload",
+        )
+    resolved = Path(raw).expanduser().resolve()
+    name_lower = resolved.name.lower()
+
+    if (
+        name_lower in _SENSITIVE_UPLOAD_EXACT
+        or name_lower.startswith(".env.")
+        or name_lower.startswith("id_rsa.")
+        or name_lower.startswith("id_ed25519.")
+        or resolved.suffix.lower() in _SENSITIVE_UPLOAD_SUFFIXES
+    ):
+        raise SecurityViolationError(
+            f"基於安全防護拒絕上傳敏感機密檔案：{resolved.name}",
+            module="semantic.actions",
+            stage="validate_upload",
+            context={"filename": resolved.name},
+        )
+
+    if not resolved.exists() or not resolved.is_file():
+        raise FatalError(
+            f"找不到要上傳的檔案（或非一般檔案）：{resolved}",
+            module="semantic.actions",
+            stage="validate_upload",
+        )
+
+    if allowed_dirs:
+        permitted = False
+        for d in allowed_dirs:
+            try:
+                allowed_root = Path(d).expanduser().resolve()
+                resolved.relative_to(allowed_root)
+                permitted = True
+                break
+            except ValueError:
+                continue
+        if not permitted:
+            raise SecurityViolationError(
+                f"拒絕上傳非允許目錄內的檔案：{resolved.name}",
+                module="semantic.actions",
+                stage="validate_upload",
+                context={"filename": resolved.name},
+            )
+
+    return resolved
 
 
 def _resolve_locator(page: Any, element: SemanticElement) -> Any:
@@ -93,6 +186,29 @@ class SemanticActionExecutor:
             target_ref=element.ref,
             url=page.url,
             message=f"已於 {element.to_compact_line()} 選取 {option!r} (values={selected})",
+        )
+
+    async def upload_file(
+        self,
+        page: Any,
+        snapshot: PageSnapshot,
+        ref: str,
+        file_path: str | Path,
+        *,
+        allowed_dirs: Sequence[str] = (),
+        timeout_ms: int = 10000,
+    ) -> ActionResult:
+        """安全驗證檔案後，透過 Playwright set_input_files 上傳至目標元件（不彈系統對話框）。"""
+        safe_path = validate_upload_path(file_path, allowed_dirs=allowed_dirs)
+        element = self._lookup(snapshot, ref)
+        locator = _resolve_locator(page, element)
+        await locator.set_input_files(str(safe_path), timeout=timeout_ms)
+        return ActionResult(
+            ok=True,
+            action="upload_file",
+            target_ref=element.ref,
+            url=page.url,
+            message=f"已上傳檔案 {safe_path.name} 至 {element.to_compact_line()}",
         )
 
     async def press(self, page: Any, key: str) -> ActionResult:

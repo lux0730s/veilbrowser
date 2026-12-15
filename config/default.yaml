@@ -26,6 +26,9 @@ privacy:
     - "font"
     - "image"
   enforce_webrtc_protection: true
+  allow_downloads: false
+  max_download_mb: 50
+  allowed_upload_dirs: []
   # "match_host" | "random_common" | "fixed_standard"
   profile_strategy: "match_host"
   locale: null

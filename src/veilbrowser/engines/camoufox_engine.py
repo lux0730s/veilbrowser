@@ -259,7 +259,7 @@ class CamoufoxEngineAdapter(BrowserEngineAdapter):
             accepted_kwargs["persistent_context"] = True
             accepted_kwargs["user_data_dir"] = str(temp_dir)
             accepted_kwargs["service_workers"] = "allow"
-            accepted_kwargs["accept_downloads"] = False
+            accepted_kwargs["accept_downloads"] = self._privacy_config.allow_downloads
             if self._engine_config.ignore_https_errors:
                 accepted_kwargs["ignore_https_errors"] = True
 
@@ -274,7 +274,7 @@ class CamoufoxEngineAdapter(BrowserEngineAdapter):
             else:
                 ctx_kwargs: Dict[str, Any] = {
                     "service_workers": "block",
-                    "accept_downloads": False,
+                    "accept_downloads": self._privacy_config.allow_downloads,
                     "ignore_https_errors": self._engine_config.ignore_https_errors,
                 }
                 context = await launched.new_context(**ctx_kwargs)

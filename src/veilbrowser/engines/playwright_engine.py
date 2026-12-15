@@ -166,7 +166,7 @@ class PlaywrightEngineAdapter(BrowserEngineAdapter):
         ctx_kwargs["service_workers"] = (
             "block" if self._privacy_config.mode == PrivacyMode.STRICT else "allow"
         )
-        ctx_kwargs["accept_downloads"] = False
+        ctx_kwargs["accept_downloads"] = self._privacy_config.allow_downloads
         ctx_kwargs["ignore_https_errors"] = self._engine_config.ignore_https_errors
         if proxy is not None:
             ctx_kwargs["proxy"] = proxy.to_playwright_proxy(

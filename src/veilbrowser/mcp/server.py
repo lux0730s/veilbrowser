@@ -23,7 +23,7 @@ from veilbrowser.proxy.manager import ProxyManager
 logger = logging.getLogger(__name__)
 
 SERVER_NAME = "veilbrowser"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.2.1"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
@@ -51,6 +51,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "description": "是否啟用 strict 極致防追蹤模式（預設 false 為 balanced）",
                     "default": False,
                 },
+                "allow_downloads": {
+                    "type": "boolean",
+                    "description": "是否允許下載檔案至該會話專屬隔離暫存夾（關窗一併自動銷毀，預設 false）",
+                    "default": False,
+                },
             },
         },
     },
@@ -73,7 +78,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "veil_observe",
-        "description": "重新擷取目前活躍分頁的低 Token 語意快照；支援 diff=true（同頁無變動回 NO_CHANGE）、list_tabs=true 或 tab_index 切換分頁。",
+        "description": "重新擷取目前活躍分頁的低 Token 語意快照；支援 diff=true、list_tabs=true、tab_index 切換分頁，以及按需截圖備援（screenshot=true）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -91,6 +96,21 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "tab_index": {
                     "type": "integer",
                     "description": "選填分頁索引（0 起算），切換至指定分頁並回傳其快照",
+                },
+                "screenshot": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "遇到 canvas／圖表／視覺異常時按需截圖至 session 隔離暫存夾（預設 JPEG 省流量，關窗自動銷毀）",
+                },
+                "screenshot_full_page": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "搭配 screenshot=true 時是否擷取整頁長截圖",
+                },
+                "screenshot_as_image": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "搭配 screenshot=true 時是否同時回傳標準 MCP image 內容塊給多模態模型觀看",
                 },
             },
             "required": ["session_id"],
@@ -120,20 +140,24 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "veil_fill",
-        "description": "在輸入框填入文字，或設 select=true 於原生 <select> 下拉選單選取指定選項。",
+        "description": "在輸入框填入文字、設 select=true 選取原生 <select> 下拉選單，或提供 file_path 上傳檔案至 <input type=file>（自動封鎖機密檔）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {"type": "string", "description": "會話編號"},
-                "ref": {"type": "string", "description": "目標輸入框或下拉選單編號（如 @e1）"},
+                "ref": {"type": "string", "description": "目標輸入框、下拉選單或檔案上傳元件編號（如 @e1）"},
                 "text": {"type": "string", "description": "要填入的文字內容（或 select=true 時的選項文字／值）"},
                 "select": {
                     "type": "boolean",
                     "default": False,
                     "description": "設為 true 以操作原生 <select> 下拉選單（依 label 或 value 選取）",
                 },
+                "file_path": {
+                    "type": "string",
+                    "description": "選填本機檔案路徑；填入時直接上傳至目標檔案輸入框（拒傳 .env / .pem / .key 等機密檔）",
+                },
             },
-            "required": ["session_id", "ref", "text"],
+            "required": ["session_id", "ref"],
         },
     },
     {
@@ -195,8 +219,41 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "選填網址關鍵字（如 /api/price），自動過濾並回傳對應的背景 JSON API 回應",
                 },
+                "include_downloads": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "設為 true 時附帶本會話隔離暫存夾內的所有已下載檔案清單",
+                },
             },
             "required": ["session_id"],
+        },
+    },
+    {
+        "name": "veil_handoff_human",
+        "description": "遇到登入、2FA 驗證碼、人機驗證或確認付款時，暫停自動化並將可見視窗（headless=false）交由真人接手，待完成條件達成後回傳最新快照。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_id": {"type": "string", "description": "會話編號"},
+                "reason": {
+                    "type": "string",
+                    "description": "請真人協助操作的簡短說明（如：請完成登入或人機驗證）",
+                },
+                "wait_for_url_contains": {
+                    "type": "string",
+                    "description": "接手完成條件之一：操作完成後目標網址會包含的字串（如 /dashboard）",
+                },
+                "wait_for_text": {
+                    "type": "string",
+                    "description": "接手完成條件之一：操作完成後畫面上會出現的可見文字（如 驗證成功）",
+                },
+                "timeout_sec": {
+                    "type": "integer",
+                    "default": 180,
+                    "description": "最長等待真人操作秒數（5~600，預設 180）",
+                },
+            },
+            "required": ["session_id", "reason"],
         },
     },
     {
@@ -310,6 +367,7 @@ class VeilMcpServer:
                     bandwidth_saver=args.get("bandwidth_saver"),
                     no_adblock=bool(args.get("no_adblock", False)),
                     strict_mode=bool(args.get("strict_mode", False)),
+                    allow_downloads=args.get("allow_downloads"),
                 )
                 payload = {
                     "session_id": session.session_id,
@@ -356,9 +414,34 @@ class VeilMcpServer:
                     snap = await session.switch_tab(int(args["tab_index"]))
                 else:
                     snap = await session.observe()
-                return self._tool_text(
-                    msg_id, session.format_snapshot(snap, diff=diff_mode)
-                )
+                rendered = session.format_snapshot(snap, diff=diff_mode)
+                if bool(args.get("screenshot", False)):
+                    as_image = bool(args.get("screenshot_as_image", False))
+                    shot = await session.screenshot(
+                        full_page=bool(args.get("screenshot_full_page", False)),
+                        include_base64=as_image,
+                    )
+                    rendered = (
+                        f"{rendered}\n\n"
+                        f"[SCREENSHOT] path={shot['path']} ({shot['bytes']} bytes, {shot['mime_type']})"
+                    )
+                    if as_image and shot.get("base64"):
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "content": [
+                                    {"type": "text", "text": rendered},
+                                    {
+                                        "type": "image",
+                                        "data": shot["base64"],
+                                        "mimeType": shot["mime_type"],
+                                    },
+                                ],
+                                "isError": False,
+                            },
+                        }
+                return self._tool_text(msg_id, rendered)
 
             if name == "veil_click":
                 sid = self._require_str(args, "session_id")
@@ -366,39 +449,53 @@ class VeilMcpServer:
                 observe_after = bool(args.get("observe_after", False))
                 diff_mode = bool(args.get("diff", False))
                 session = await self._pool.get_session(sid)
+                prev_dl_count = len(await session.list_downloads())
                 res = await session.click(ref)
+                downloads_after = await session.list_downloads()
+                new_downloads = downloads_after[prev_dl_count:]
                 if observe_after:
                     snap = await session.observe()
                     rendered = session.format_snapshot(snap, diff=diff_mode)
+                    dl_note = (
+                        f"\n[DOWNLOADS] {json.dumps(new_downloads, ensure_ascii=False)}"
+                        if new_downloads
+                        else ""
+                    )
                     return self._tool_text(
                         msg_id,
-                        f"[CLICKED] {res.message}\n\n{rendered}",
+                        f"[CLICKED] {res.message}{dl_note}\n\n{rendered}",
                     )
+                click_payload: Dict[str, Any] = {
+                    "ok": res.ok,
+                    "action": res.action,
+                    "ref": res.target_ref,
+                    "url": res.url,
+                    "message": res.message,
+                }
+                if new_downloads:
+                    click_payload["downloads"] = new_downloads
                 return self._tool_text(
                     msg_id,
-                    json.dumps(
-                        {
-                            "ok": res.ok,
-                            "action": res.action,
-                            "ref": res.target_ref,
-                            "url": res.url,
-                            "message": res.message,
-                        },
-                        ensure_ascii=False,
-                    ),
+                    json.dumps(click_payload, ensure_ascii=False),
                 )
 
             if name == "veil_fill":
                 sid = self._require_str(args, "session_id")
                 ref = self._require_str(args, "ref")
-                text_val = str(args.get("text", ""))
+                file_path = args.get("file_path")
                 select_mode = bool(args.get("select", False))
                 session = await self._pool.get_session(sid)
-                res = (
-                    await session.select(ref, text_val)
-                    if select_mode
-                    else await session.fill(ref, text_val)
-                )
+                if file_path is not None and str(file_path).strip():
+                    res = await session.upload_file(ref, str(file_path).strip())
+                else:
+                    if "text" not in args:
+                        raise ValueError("缺少必要參數：text 或 file_path")
+                    text_val = str(args.get("text", ""))
+                    res = (
+                        await session.select(ref, text_val)
+                        if select_mode
+                        else await session.fill(ref, text_val)
+                    )
                 return self._tool_text(
                     msg_id,
                     json.dumps(
@@ -462,6 +559,7 @@ class VeilMcpServer:
                 note = args.get("note")
                 include_json = bool(args.get("include_json", False))
                 json_filter = args.get("json_filter")
+                include_downloads = bool(args.get("include_downloads", False))
                 session = await self._pool.get_session(sid)
                 if note is not None and str(note).strip():
                     await session.record_feedback(str(note).strip())
@@ -470,7 +568,25 @@ class VeilMcpServer:
                     report["captured_json"] = await session.get_captured_json(
                         url_contains=str(json_filter).strip() if json_filter else None,
                     )
+                if include_downloads:
+                    report["downloads"] = await session.list_downloads()
                 return self._tool_text(msg_id, json.dumps(report, ensure_ascii=False))
+
+            if name == "veil_handoff_human":
+                sid = self._require_str(args, "session_id")
+                reason = self._require_str(args, "reason")
+                session = await self._pool.get_session(sid)
+                snap = await session.handoff_to_human(
+                    reason=reason,
+                    wait_for_url_contains=args.get("wait_for_url_contains"),
+                    wait_for_text=args.get("wait_for_text"),
+                    timeout_sec=float(args.get("timeout_sec", 180)),
+                )
+                rendered = session.format_snapshot(snap, diff=False)
+                return self._tool_text(
+                    msg_id,
+                    f"[HUMAN_HANDOFF_COMPLETED]\n\n{rendered}",
+                )
 
             if name == "veil_close_session":
                 sid = self._require_str(args, "session_id")
