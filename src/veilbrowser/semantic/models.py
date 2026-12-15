@@ -48,6 +48,7 @@ class PageSnapshot:
     snapshot_chars: int = 0
     truncated_elements: bool = False
     truncated_text: bool = False
+    content_source: str = "body"
 
     @property
     def ref_map(self) -> Dict[str, SemanticElement]:
@@ -81,6 +82,63 @@ class PageSnapshot:
             lines.append(self.text_summary)
             if self.truncated_text:
                 lines.append("... (content truncated)")
+
+        return "\n".join(lines)
+
+    def to_diff_prompt_text(self, previous: Optional["PageSnapshot"]) -> str:
+        """與前一次快照比較，僅輸出同頁變更部分；無變動時回傳極簡 NO_CHANGE，跨頁或大幅改版自動回完整快照。"""
+        if previous is None or previous.url != self.url:
+            return self.to_prompt_text()
+
+        def _sig(el: SemanticElement) -> tuple:
+            return (el.role, el.name, el.occurrence, el.value, el.checked, el.disabled, el.hint)
+
+        prev_sigs = {_sig(el) for el in previous.elements}
+        curr_sigs = {_sig(el) for el in self.elements}
+        added_or_changed = [el for el in self.elements if _sig(el) not in prev_sigs]
+        removed_count = len(prev_sigs - curr_sigs)
+
+        prev_lines = previous.text_summary.splitlines() if previous.text_summary else []
+        curr_lines = self.text_summary.splitlines() if self.text_summary else []
+        prev_line_set = set(prev_lines)
+        curr_line_set = set(curr_lines)
+        added_lines = [ln for ln in curr_lines if ln not in prev_line_set]
+        removed_lines_count = sum(1 for ln in prev_lines if ln not in curr_line_set)
+
+        if (
+            not added_or_changed
+            and removed_count == 0
+            and not added_lines
+            and removed_lines_count == 0
+            and previous.title == self.title
+        ):
+            return (
+                f"URL: {self.url}\n"
+                f"TITLE: {self.title}\n"
+                f"STATUS: NO_CHANGE (elements={len(self.elements)}, identical to previous snapshot)"
+            )
+
+        # 若超過 60% 元素變動（例如未換網址的 SPA 大切頁），自動回完整快照避免 AI 遺失上下文
+        base_total = max(1, len(previous.elements), len(self.elements))
+        if (len(added_or_changed) + removed_count) / base_total > 0.6:
+            return self.to_prompt_text()
+
+        lines = [
+            f"URL: {self.url}",
+            f"TITLE: {self.title}",
+            f"DIFF_FROM_PREVIOUS: +{len(added_or_changed)} / -{removed_count} elements",
+        ]
+        if added_or_changed:
+            lines.append("ADDED_OR_UPDATED_ELEMENTS:")
+            for el in added_or_changed:
+                lines.append(f"  {el.to_compact_line()}")
+        if added_lines:
+            lines.append("ADDED_CONTENT:")
+            lines.extend(added_lines[:80])
+            if len(added_lines) > 80:
+                lines.append("... (more diff lines truncated)")
+        elif removed_lines_count > 0:
+            lines.append(f"CONTENT_NOTE: {removed_lines_count} lines removed")
 
         return "\n".join(lines)
 

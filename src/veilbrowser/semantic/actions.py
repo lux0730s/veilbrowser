@@ -74,6 +74,27 @@ class SemanticActionExecutor:
             message=f"已於 {element.to_compact_line()} 填入 {len(text)} 字元",
         )
 
+    async def select(
+        self,
+        page: Any,
+        snapshot: PageSnapshot,
+        ref: str,
+        option: str,
+        *,
+        timeout_ms: int = 10000,
+    ) -> ActionResult:
+        """於原生 <select> 下拉選單依選項文字（label）或值（value）選取目標項目。"""
+        element = self._lookup(snapshot, ref)
+        locator = _resolve_locator(page, element)
+        selected = await locator.select_option(option, timeout=timeout_ms)
+        return ActionResult(
+            ok=True,
+            action="select",
+            target_ref=element.ref,
+            url=page.url,
+            message=f"已於 {element.to_compact_line()} 選取 {option!r} (values={selected})",
+        )
+
     async def press(self, page: Any, key: str) -> ActionResult:
         await page.keyboard.press(key)
         return ActionResult(

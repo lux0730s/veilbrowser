@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import logging
 import sys
@@ -46,41 +47,65 @@ def _detect_host_os_name() -> str:
     return "linux"
 
 
+_CANDIDATE_PACKAGES: Tuple[str, ...] = ("camoucat", "camoufox")
+
+
+def _find_pkgman_module() -> Tuple[Optional[str], Optional[Any], Optional[str]]:
+    """優先尋找新套件 camoucat，向下相容舊套件 camoufox。"""
+    last_err: Optional[str] = None
+    for pkg in _CANDIDATE_PACKAGES:
+        try:
+            mod = importlib.import_module(f"{pkg}.pkgman")
+            return pkg, mod, None
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)
+    return None, None, last_err
+
+
 def check_camoufox_status() -> Dict[str, Any]:
-    """檢查 Camoufox Python 套件與瀏覽器本體執行檔是否皆已就緒（絕不自動觸發下載）。"""
-    try:
-        import camoufox.pkgman as pkgman  # type: ignore[import-not-found]
-    except Exception as exc:  # noqa: BLE001
+    """檢查 Camoucat / Camoufox Python 套件與瀏覽器本體執行檔是否皆已就緒（絕不自動觸發下載）。"""
+    pkg_name, pkgman, err = _find_pkgman_module()
+    if pkgman is None or pkg_name is None:
         return {
+            "package_name": None,
             "package_installed": False,
             "binary_ready": False,
             "executable": None,
-            "reason": f"camoufox 套件未安裝：{exc}",
+            "reason": f"camoucat / camoufox 套件未安裝：{err}",
         }
 
     try:
-        sig = inspect.signature(pkgman.camoufox_path)
-        if "download_if_missing" in sig.parameters:
-            browser_dir = pkgman.camoufox_path(download_if_missing=False)
+        path_fn = getattr(pkgman, "camoucat_path", None) or getattr(
+            pkgman, "camoufox_path", None
+        )
+        if path_fn is not None and "download_if_missing" in inspect.signature(path_fn).parameters:
+            browser_dir = path_fn(download_if_missing=False)
         else:
             browser_dir = Path(pkgman.INSTALL_DIR)
             if not browser_dir.exists() or not any(browser_dir.iterdir()):
                 return {
+                    "package_name": pkg_name,
                     "package_installed": True,
                     "binary_ready": False,
                     "executable": None,
-                    "reason": "Camoufox 瀏覽器本體尚未下載（請執行 `python -m camoufox fetch`）",
+                    "reason": f"{pkg_name} 瀏覽器本體尚未下載（請執行 `python -m {pkg_name} fetch`）",
                 }
         exe = pkgman.launch_path(browser_dir)
         exe_exists = bool(exe and Path(exe).exists())
         return {
+            "package_name": pkg_name,
             "package_installed": True,
             "binary_ready": exe_exists,
             "executable": str(exe) if exe_exists else None,
-            "reason": None if exe_exists else "Camoufox 執行檔不存在（請執行 `python -m camoufox fetch`）",
+            "reason": (
+                None
+                if exe_exists
+                else f"{pkg_name} 執行檔不存在（請執行 `python -m {pkg_name} fetch`）"
+            ),
         }
     except Exception as exc:  # noqa: BLE001
         return {
+            "package_name": pkg_name,
             "package_installed": True,
             "binary_ready": False,
             "executable": None,
@@ -89,18 +114,26 @@ def check_camoufox_status() -> Dict[str, Any]:
 
 
 def _import_camoufox_symbols() -> Tuple[Any, Any, Any]:
-    try:
-        from camoufox.addons import DefaultAddons  # type: ignore[import-not-found]
-        from camoufox.async_api import AsyncCamoufox  # type: ignore[import-not-found]
-        from camoufox.utils import launch_options  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise EngineUnavailableError(
-            "尚未安裝可選核心 camoufox（請執行 pip install -e '.[camoufox]' 與 python -m camoufox fetch）",
-            module="engines.camoufox_engine",
-            stage="import",
-            cause=exc,
-        ) from exc
-    return AsyncCamoufox, DefaultAddons, launch_options
+    """優先載入新套件 camoucat，並完整向下相容舊套件 camoufox。"""
+    last_exc: Optional[Exception] = None
+    for pkg in _CANDIDATE_PACKAGES:
+        try:
+            addons_mod = importlib.import_module(f"{pkg}.addons")
+            async_mod = importlib.import_module(f"{pkg}.async_api")
+            utils_mod = importlib.import_module(f"{pkg}.utils")
+            async_cls = getattr(async_mod, "AsyncCamoucat", None) or getattr(
+                async_mod, "AsyncCamoufox"
+            )
+            return async_cls, addons_mod.DefaultAddons, utils_mod.launch_options
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+
+    raise EngineUnavailableError(
+        "尚未安裝可選核心 camoucat / camoufox（請執行 pip install -e '.[camoufox]' 與 python -m camoufox fetch）",
+        module="engines.camoufox_engine",
+        stage="import",
+        cause=last_exc,
+    ) from last_exc
 
 
 def _ensure_fpgen_unicode_safe() -> None:

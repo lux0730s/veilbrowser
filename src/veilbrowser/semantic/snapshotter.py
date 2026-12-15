@@ -190,15 +190,27 @@ class SemanticSnapshotter:
             max_elements=self._config.max_interactive_elements,
         )
 
-        # 2. 只讀萃取純文字摘要與原始 HTML 長度（零 DOM 修改）
+        # 2. 只讀萃取純文字摘要與原始 HTML 長度（優先鎖定 <article>/<main> 濾掉導覽列，低於門檻安全退回 body）
         metrics = await page.evaluate(
             """() => {
                 const htmlLen = document.documentElement ? document.documentElement.outerHTML.length : 0;
+                const MIN_MAIN_CHARS = 120;
+                const selectors = ['article', 'main', '[role="main"]'];
+                for (const sel of selectors) {
+                    const el = document.querySelector(sel);
+                    if (el) {
+                        const t = (el.innerText || '').trim();
+                        if (t.length >= MIN_MAIN_CHARS) {
+                            return { htmlLen, text: t, contentSource: sel };
+                        }
+                    }
+                }
                 const text = document.body ? (document.body.innerText || '') : '';
-                return { htmlLen, text };
+                return { htmlLen, text, contentSource: 'body' };
             }"""
         )
         raw_html_chars = int(metrics.get("htmlLen", 0))
+        content_source = str(metrics.get("contentSource", "body") or "body")
         text_summary, truncated_text = compact_plain_text(
             str(metrics.get("text", "")),
             max_chars=self._config.max_text_chars,
@@ -212,6 +224,7 @@ class SemanticSnapshotter:
             raw_html_chars=raw_html_chars,
             truncated_elements=truncated_elements,
             truncated_text=truncated_text,
+            content_source=content_source,
         )
         snapshot.snapshot_chars = len(snapshot.to_prompt_text())
         return snapshot

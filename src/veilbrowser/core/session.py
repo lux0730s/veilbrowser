@@ -6,7 +6,7 @@ import asyncio
 import logging
 import secrets
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 from veilbrowser.config.models import VeilConfig
@@ -14,7 +14,11 @@ from veilbrowser.core.exceptions import (
     NavigationTimeoutError,
     SecurityViolationError,
 )
-from veilbrowser.diagnostics.collector import FeedbackCollector
+from veilbrowser.diagnostics.collector import (
+    FeedbackCollector,
+    sanitize_snippet,
+    sanitize_url,
+)
 from veilbrowser.semantic.models import ActionResult, PageSnapshot
 
 if TYPE_CHECKING:
@@ -40,6 +44,8 @@ class EphemeralSession:
         self._config = config
         self._snapshotter = snapshotter
         self._action_executor = action_executor
+        self._active_page: Any = handle.page
+        self._prev_snapshot: Optional[PageSnapshot] = None
         self._last_snapshot: Optional[PageSnapshot] = None
         self._feedback = FeedbackCollector(
             session_id=handle.session_id,
@@ -48,6 +54,21 @@ class EphemeralSession:
         )
         if handle.context is not None:
             self._feedback.attach_to_context(handle.context)
+            if hasattr(handle.context, "on"):
+                handle.context.on("page", self._on_new_page)
+
+    def _on_new_page(self, new_page: Any) -> None:
+        """當點擊 target=_blank 或彈出新分頁時，自動切換活躍分頁並套用逾時設定。"""
+        self._active_page = new_page
+        try:
+            if hasattr(new_page, "set_default_navigation_timeout"):
+                new_page.set_default_navigation_timeout(
+                    self._config.engine.navigation_timeout_ms
+                )
+            if hasattr(new_page, "set_default_timeout"):
+                new_page.set_default_timeout(self._config.engine.action_timeout_ms)
+        except Exception:  # noqa: BLE001
+            pass
 
     @property
     def session_id(self) -> str:
@@ -72,8 +93,12 @@ class EphemeralSession:
 
     @property
     def page(self) -> Any:
-        """提供給進階測試或自檢腳本的底層 Page 參考。"""
-        return self._handle.page
+        """提供給進階測試或自檢腳本的目前活躍 Page 參考（自動跟隨新分頁）。"""
+        return self._get_active_page()
+
+    @property
+    def prev_snapshot(self) -> Optional[PageSnapshot]:
+        return self._prev_snapshot
 
     @property
     def last_snapshot(self) -> Optional[PageSnapshot]:
@@ -125,17 +150,148 @@ class EphemeralSession:
         """開啟或關閉終端機即時反饋輸出。"""
         self._feedback.set_live_print(enabled)
 
-    def _get_active_page(self) -> Any:
-        """取得目前最新且尚未關閉的分頁（支援使用者多開分頁場景）。"""
+    def _get_open_pages(self) -> List[Any]:
         context = self._handle.context
-        if context is not None:
-            for p in reversed(list(context.pages)):
-                try:
-                    if not p.is_closed():
-                        return p
-                except Exception:  # noqa: BLE001
-                    continue
+        if context is None or not hasattr(context, "pages"):
+            return [self._active_page] if self._active_page is not None else []
+        open_pages: List[Any] = []
+        for p in list(context.pages):
+            try:
+                if not hasattr(p, "is_closed") or not p.is_closed():
+                    open_pages.append(p)
+            except Exception:  # noqa: BLE001
+                continue
+        return open_pages
+
+    def _get_active_page(self) -> Any:
+        """取得目前活躍且尚未關閉的分頁（自動跟隨新開分頁，若舊分頁已關則切回最新分頁）。"""
+        if self._active_page is not None:
+            try:
+                if not hasattr(self._active_page, "is_closed") or not self._active_page.is_closed():
+                    return self._active_page
+            except Exception:  # noqa: BLE001
+                pass
+        open_pages = self._get_open_pages()
+        if open_pages:
+            self._active_page = open_pages[-1]
+            return self._active_page
         return self._handle.page
+
+    def list_tabs(self) -> List[Dict[str, Any]]:
+        """列出此會話所有尚未關閉的分頁清單與目前作用中分頁索引。"""
+        active = self._get_active_page()
+        tabs: List[Dict[str, Any]] = []
+        for idx, p in enumerate(self._get_open_pages()):
+            tabs.append(
+                {
+                    "index": idx,
+                    "url": getattr(p, "url", ""),
+                    "active": p is active,
+                }
+            )
+        return tabs
+
+    async def switch_tab(self, index: int) -> PageSnapshot:
+        """切換至指定索引分頁並立即回傳該分頁語意快照。"""
+        open_pages = self._get_open_pages()
+        if index < 0 or index >= len(open_pages):
+            raise ValueError(
+                f"分頁索引超出範圍：{index}（目前開啟 {len(open_pages)} 個分頁）"
+            )
+        target = open_pages[index]
+        self._active_page = target
+        try:
+            if hasattr(target, "bring_to_front"):
+                await target.bring_to_front()
+        except Exception:  # noqa: BLE001
+            pass
+        return await self.observe()
+
+    def format_snapshot(self, snapshot: PageSnapshot, *, diff: bool = False) -> str:
+        """依 diff 旗標輸出完整語意快照，或相對於前一次快照的極簡 Diff（含 429 限流紅燈）。"""
+        body = (
+            snapshot.to_diff_prompt_text(self._prev_snapshot)
+            if diff
+            else snapshot.to_prompt_text()
+        )
+        banner = self.rate_limit_banner()
+        return f"{banner}\n\n{body}" if banner else body
+
+    def rate_limit_banner(self) -> Optional[str]:
+        """若本會話曾收到 HTTP 429 限流回應，回傳醒目警告橫幅提醒駕駛降速或換代理。"""
+        count = self._feedback.rate_limit_count
+        if count <= 0:
+            return None
+        url = self._feedback.last_rate_limit_url or ""
+        suffix = f" ({url[:80]})" if url else ""
+        return f"[ALERT: RATE_LIMITED HTTP 429 x{count}{suffix}]"
+
+    async def get_captured_json(
+        self,
+        *,
+        url_contains: Optional[str] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """取得目前頁面背景收到的去敏 JSON API 回應（不額外發送請求）。"""
+        await self._feedback.flush()
+        return self._feedback.get_captured_json(
+            url_contains=url_contains,
+            limit=limit,
+        )
+
+    async def wait_for_response(
+        self,
+        url_contains: str,
+        *,
+        timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """等待符合網址關鍵字的背景回應抵達（毫秒級出手，不必死等整頁圖片）。"""
+        needle = url_contains.strip().lower()
+        effective_timeout = timeout_ms or self._config.engine.navigation_timeout_ms
+        active_page = self._get_active_page()
+        loop = asyncio.get_running_loop()
+        matched: asyncio.Future[Any] = loop.create_future()
+
+        def _on_resp(response: Any) -> None:
+            if matched.done():
+                return
+            try:
+                if needle in str(getattr(response, "url", "")).lower():
+                    matched.set_result(response)
+            except Exception:  # noqa: BLE001
+                pass
+
+        active_page.on("response", _on_resp)
+        try:
+            resp = await asyncio.wait_for(matched, timeout=effective_timeout / 1000.0)
+        except asyncio.TimeoutError as exc:
+            raise NavigationTimeoutError(
+                f"等待目標 API 回應逾時（{effective_timeout}ms）：{url_contains!r}",
+                module="core.session",
+                stage="wait_for_response",
+                context={"session_id": self.session_id, "url_contains": url_contains[:80]},
+                cause=exc,
+            ) from exc
+        finally:
+            if hasattr(active_page, "remove_listener"):
+                try:
+                    active_page.remove_listener("response", _on_resp)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        excerpt = ""
+        try:
+            raw_text = await asyncio.wait_for(resp.text(), timeout=2.0)
+            excerpt = sanitize_snippet(raw_text, max_chars=2000)
+        except Exception:  # noqa: BLE001
+            excerpt = ""
+
+        return {
+            "ok": True,
+            "url": sanitize_url(str(getattr(resp, "url", ""))),
+            "status": int(getattr(resp, "status", 0)),
+            "body_excerpt": excerpt,
+        }
 
     async def record_feedback(self, note: str = "") -> Dict[str, Any]:
         """主動回報當下遇到的問題（如網站跳出「發生錯誤」），即時封存現場畫面與最近 API 軌跡。"""
@@ -194,8 +350,9 @@ class EphemeralSession:
             )
 
         effective_timeout = timeout_ms or self._config.engine.navigation_timeout_ms
+        active_page = self._get_active_page()
         try:
-            await self._handle.page.goto(
+            await active_page.goto(
                 url,
                 wait_until=wait_until,
                 timeout=effective_timeout,
@@ -214,47 +371,111 @@ class EphemeralSession:
         return await self.observe()
 
     async def observe(self) -> PageSnapshot:
-        """擷取目前頁面的低 Token 語意快照（零 DOM 污染優先）。"""
-        snapshot = await self._snapshotter.capture(self._handle.page)
+        """擷取目前活躍分頁的低 Token 語意快照（零 DOM 污染優先）。"""
+        self._prev_snapshot = self._last_snapshot
+        snapshot = await self._snapshotter.capture(self._get_active_page())
         self._last_snapshot = snapshot
         return snapshot
 
     async def click(self, ref: str) -> ActionResult:
-        """點擊語意編號對應元素（如 '@e1'）。"""
+        """點擊語意編號對應元素（如 '@e1'）；若觸發 target=_blank 新分頁會自動跟隨切換。"""
         snapshot = await self._ensure_snapshot()
-        return await self._action_executor.click(
-            self._handle.page,
-            snapshot,
-            ref,
-            timeout_ms=self._config.engine.action_timeout_ms,
-        )
+        prev_pages = self._get_open_pages()
+        active_page = self._get_active_page()
+        context = self._handle.context
+        loop = asyncio.get_running_loop()
+        popup_fut: asyncio.Future[Any] = loop.create_future()
+
+        def _on_popup(p: Any) -> None:
+            if not popup_fut.done():
+                popup_fut.set_result(p)
+
+        can_listen = context is not None and hasattr(context, "on")
+        if can_listen:
+            context.on("page", _on_popup)
+
+        try:
+            res = await self._action_executor.click(
+                active_page,
+                snapshot,
+                ref,
+                timeout_ms=self._config.engine.action_timeout_ms,
+            )
+            new_page: Any = None
+            if popup_fut.done():
+                new_page = popup_fut.result()
+            else:
+                # 針對連結／按鈕點擊給予極短彈窗同步窗（若有新分頁立即喚醒，無則快速返回）
+                try:
+                    new_page = await asyncio.wait_for(popup_fut, timeout=0.25)
+                except asyncio.TimeoutError:
+                    new_page = None
+        finally:
+            if can_listen and hasattr(context, "remove_listener"):
+                try:
+                    context.remove_listener("page", _on_popup)
+                except Exception:  # noqa: BLE001
+                    pass
+
+        if new_page is None:
+            curr_pages = self._get_open_pages()
+            diff_pages = [p for p in curr_pages if p not in prev_pages]
+            if diff_pages:
+                new_page = diff_pages[-1]
+
+        if new_page is not None:
+            self._active_page = new_page
+            try:
+                await self._active_page.wait_for_load_state("domcontentloaded", timeout=5000)
+            except Exception:  # noqa: BLE001
+                pass
+            res = ActionResult(
+                ok=res.ok,
+                action=res.action,
+                target_ref=res.target_ref,
+                url=getattr(self._active_page, "url", res.url),
+                message=f"{res.message}（已自動切換至新分頁）",
+            )
+        return res
 
     async def fill(self, ref: str, text: str) -> ActionResult:
         """於語意編號對應輸入框填入文字（如 '@e2'）。"""
         snapshot = await self._ensure_snapshot()
         return await self._action_executor.fill(
-            self._handle.page,
+            self._get_active_page(),
             snapshot,
             ref,
             text,
             timeout_ms=self._config.engine.action_timeout_ms,
         )
 
+    async def select(self, ref: str, option: str) -> ActionResult:
+        """於語意編號對應之原生 <select> 下拉選單選取目標選項（支援顯示文字或 value）。"""
+        snapshot = await self._ensure_snapshot()
+        return await self._action_executor.select(
+            self._get_active_page(),
+            snapshot,
+            ref,
+            option,
+            timeout_ms=self._config.engine.action_timeout_ms,
+        )
+
     async def press(self, key: str) -> ActionResult:
         """送出鍵盤按鍵（例如 'Enter', 'Escape'）。"""
-        return await self._action_executor.press(self._handle.page, key)
+        return await self._action_executor.press(self._get_active_page(), key)
 
     async def scroll(self, direction: str = "down", pixels: int = 600) -> ActionResult:
         """捲動頁面視窗。"""
         return await self._action_executor.scroll(
-            self._handle.page, direction=direction, pixels=pixels
+            self._get_active_page(), direction=direction, pixels=pixels
         )
 
     async def go_back(self, *, timeout_ms: Optional[int] = None) -> PageSnapshot:
         """返回瀏覽器上一頁，並立即回傳最新語意快照。"""
         effective_timeout = timeout_ms or self._config.engine.navigation_timeout_ms
+        active_page = self._get_active_page()
         try:
-            await self._handle.page.go_back(
+            await active_page.go_back(
                 wait_until="domcontentloaded",
                 timeout=effective_timeout,
             )
@@ -278,8 +499,9 @@ class EphemeralSession:
     ) -> ActionResult:
         """等待頁面上出現指定可見文字（適用慢載入 SPA）。"""
         effective_timeout = timeout_ms or self._config.engine.action_timeout_ms
+        active_page = self._get_active_page()
         try:
-            await self._handle.page.get_by_text(text).first.wait_for(
+            await active_page.get_by_text(text).first.wait_for(
                 state="visible",
                 timeout=effective_timeout,
             )
@@ -296,14 +518,14 @@ class EphemeralSession:
         return ActionResult(
             ok=True,
             action="wait_for_text",
-            url=self._handle.page.url,
+            url=active_page.url,
             message=f"目標文字已出現：{text[:60]}",
         )
 
     async def inspect_storage_state(self) -> Dict[str, Any]:
         """檢查目前頁面是否留有任何 Cookie / LocalStorage / SessionStorage（供驗收自檢用）。"""
         cookies = await self._handle.context.cookies()
-        storage = await self._handle.page.evaluate(
+        storage = await self._get_active_page().evaluate(
             """() => {
                 const safeKeys = (store) => {
                     try { return Object.keys(store); } catch (e) { return []; }
@@ -327,7 +549,7 @@ class EphemeralSession:
 
     async def load_html(self, html: str) -> None:
         """直接將離線 HTML 載入目前頁面（零外部連線）。"""
-        await self._handle.page.set_content(html, wait_until="domcontentloaded")
+        await self._get_active_page().set_content(html, wait_until="domcontentloaded")
 
     async def wait_until_closed(self) -> None:
         """阻塞等待使用者手動關閉所有瀏覽器視窗／分頁。"""

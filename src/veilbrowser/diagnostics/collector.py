@@ -157,6 +157,7 @@ class FeedbackCollector:
         backend: str,
         max_events: int = 250,
         recent_api_limit: int = 30,
+        captured_json_limit: int = 20,
         live_print: bool = False,
         is_self_blocked: Optional[Any] = None,
     ) -> None:
@@ -167,6 +168,9 @@ class FeedbackCollector:
         self._is_self_blocked = is_self_blocked
         self._events: List[FeedbackEvent] = []
         self._recent_apis: Deque[Dict[str, Any]] = deque(maxlen=recent_api_limit)
+        self._captured_json: Deque[Dict[str, Any]] = deque(maxlen=captured_json_limit)
+        self._rate_limit_hits: int = 0
+        self._last_rate_limit_url: Optional[str] = None
         self._manual_snapshots: List[Dict[str, Any]] = []
         self._pending_tasks: List[asyncio.Task[Any]] = []
         self._attached_pages: set[int] = set()
@@ -174,6 +178,29 @@ class FeedbackCollector:
     @property
     def events(self) -> List[FeedbackEvent]:
         return list(self._events)
+
+    @property
+    def rate_limit_count(self) -> int:
+        """本會話偵測到 HTTP 429 限流回應之累積次數。"""
+        return self._rate_limit_hits
+
+    @property
+    def last_rate_limit_url(self) -> Optional[str]:
+        """最後一次觸發 HTTP 429 之去敏網址。"""
+        return self._last_rate_limit_url
+
+    def get_captured_json(
+        self,
+        *,
+        url_contains: Optional[str] = None,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """查詢背景 XHR/Fetch 收到的去敏 JSON API 回應（盯報價／查資料直讀）。"""
+        entries = list(self._captured_json)
+        if url_contains:
+            needle = url_contains.strip().lower()
+            entries = [e for e in entries if needle in str(e.get("url", "")).lower()]
+        return entries[-max(1, int(limit)) :]
 
     def set_live_print(self, enabled: bool) -> None:
         self._live_print = enabled
@@ -306,6 +333,10 @@ class FeedbackCollector:
                     }
                 )
 
+            if status == 429:
+                self._rate_limit_hits += 1
+                self._last_rate_limit_url = url
+
             if status >= 400:
                 self._schedule_task(
                     self._capture_http_error(
@@ -388,6 +419,17 @@ class FeedbackCollector:
             parsed = json.loads(body)
         except Exception:  # noqa: BLE001
             return
+
+        # 旁路保存一份去敏且有界之背景 JSON 回應摘要，供 Agent 直接讀結構化資料
+        self._captured_json.append(
+            {
+                "timestamp": self._now_iso(),
+                "method": method,
+                "status": status,
+                "url": url,
+                "body_excerpt": sanitize_snippet(body, max_chars=2000),
+            }
+        )
 
         signal = detect_json_business_error(parsed)
         if signal is None:
@@ -505,6 +547,7 @@ class FeedbackCollector:
                 for s in (blocked_samples or [])
             ],
             "event_counts": counts,
+            "rate_limit_hits": self._rate_limit_hits,
             "total_feedback_events": len(self._events),
             "events": [asdict(ev) for ev in self._events],
             "manual_snapshots": list(self._manual_snapshots),

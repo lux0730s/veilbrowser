@@ -23,7 +23,7 @@ from veilbrowser.proxy.manager import ProxyManager
 logger = logging.getLogger(__name__)
 
 SERVER_NAME = "veilbrowser"
-SERVER_VERSION = "0.1.2"
+SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
@@ -73,18 +73,32 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "veil_observe",
-        "description": "重新擷取目前頁面的低 Token 語意快照（@e1 可互動元素清單 + 精簡正文）。",
+        "description": "重新擷取目前活躍分頁的低 Token 語意快照；支援 diff=true（同頁無變動回 NO_CHANGE）、list_tabs=true 或 tab_index 切換分頁。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {"type": "string", "description": "會話編號"},
+                "diff": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "設為 true 時僅回傳與前一次同網址快照的差異（無變更則回 NO_CHANGE，極致省 Token）",
+                },
+                "list_tabs": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "設為 true 僅列出目前開啟的分頁清單（不重拍快照）",
+                },
+                "tab_index": {
+                    "type": "integer",
+                    "description": "選填分頁索引（0 起算），切換至指定分頁並回傳其快照",
+                },
             },
             "required": ["session_id"],
         },
     },
     {
         "name": "veil_click",
-        "description": "點擊語意快照中的目標元素編號（例如 @e2），零 DOM 污染定位。設 observe_after=true 可於點完直接回傳最新畫面，省一次往返。",
+        "description": "點擊語意快照中的目標元素編號（例如 @e2），零 DOM 污染定位且自動跟隨新開分頁。設 observe_after=true 可直接回傳最新畫面。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -95,19 +109,29 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "default": False,
                     "description": "點完後是否立即附帶回傳最新低 Token 語意快照",
                 },
+                "diff": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "搭配 observe_after=true 時，同頁操作僅回傳差異（NO_CHANGE 或變更元素）",
+                },
             },
             "required": ["session_id", "ref"],
         },
     },
     {
         "name": "veil_fill",
-        "description": "在語意快照中的輸入框元素（例如 @e1）填入文字。",
+        "description": "在輸入框填入文字，或設 select=true 於原生 <select> 下拉選單選取指定選項。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_id": {"type": "string", "description": "會話編號"},
-                "ref": {"type": "string", "description": "目標輸入框編號（如 @e1）"},
-                "text": {"type": "string", "description": "要填入的文字內容"},
+                "ref": {"type": "string", "description": "目標輸入框或下拉選單編號（如 @e1）"},
+                "text": {"type": "string", "description": "要填入的文字內容（或 select=true 時的選項文字／值）"},
+                "select": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "設為 true 以操作原生 <select> 下拉選單（依 label 或 value 選取）",
+                },
             },
             "required": ["session_id", "ref", "text"],
         },
@@ -139,6 +163,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "等待指定可見文字出現在畫面上",
                 },
+                "wait_for_response_url": {
+                    "type": "string",
+                    "description": "等待包含此關鍵字的背景 API 回應抵達並回傳去敏摘要（如 /api/price）",
+                },
                 "timeout_ms": {
                     "type": "integer",
                     "description": "選填等待逾時毫秒數",
@@ -149,7 +177,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "veil_get_feedback",
-        "description": "讀取網站錯誤反饋（HTTP 4xx/5xx、HTTP 200 業務錯誤、失敗請求、JS 錯誤與最近 API 軌跡）。若提供 note 會順便抓拍頁內紅字提示。",
+        "description": "讀取網站錯誤反饋（HTTP 4xx/5xx、429 限流、業務錯誤、JS 錯誤），亦可設 include_json=true 或 json_filter 查詢背景 JSON API 回應。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -157,6 +185,15 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "note": {
                     "type": "string",
                     "description": "選填備註；填入時同步抓拍當前頁面錯誤紅字與正文摘要",
+                },
+                "include_json": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "設為 true 時附帶最近攔截到的去敏背景 JSON API 回應",
+                },
+                "json_filter": {
+                    "type": "string",
+                    "description": "選填網址關鍵字（如 /api/price），自動過濾並回傳對應的背景 JSON API 回應",
                 },
             },
             "required": ["session_id"],
@@ -297,8 +334,9 @@ class VeilMcpServer:
                 wait_until = str(args.get("wait_until") or "domcontentloaded")
                 session = await self._pool.get_session(sid)
                 snap = await session.goto(url, wait_until=wait_until)
+                rendered = session.format_snapshot(snap, diff=False)
                 text = (
-                    f"{snap.to_prompt_text()}\n\n"
+                    f"{rendered}\n\n"
                     f"[METRICS] saved={snap.compression_ratio * 100:.1f}% "
                     f"({snap.raw_html_chars}->{snap.snapshot_chars} chars) | "
                     f"blocked={session.traffic_stats['blocked_total']}/{session.traffic_stats['total_requests']}"
@@ -308,20 +346,33 @@ class VeilMcpServer:
             if name == "veil_observe":
                 sid = self._require_str(args, "session_id")
                 session = await self._pool.get_session(sid)
-                snap = await session.observe()
-                return self._tool_text(msg_id, snap.to_prompt_text())
+                if bool(args.get("list_tabs", False)):
+                    return self._tool_text(
+                        msg_id,
+                        json.dumps({"tabs": session.list_tabs()}, ensure_ascii=False),
+                    )
+                diff_mode = bool(args.get("diff", False))
+                if args.get("tab_index") is not None:
+                    snap = await session.switch_tab(int(args["tab_index"]))
+                else:
+                    snap = await session.observe()
+                return self._tool_text(
+                    msg_id, session.format_snapshot(snap, diff=diff_mode)
+                )
 
             if name == "veil_click":
                 sid = self._require_str(args, "session_id")
                 ref = self._require_str(args, "ref")
                 observe_after = bool(args.get("observe_after", False))
+                diff_mode = bool(args.get("diff", False))
                 session = await self._pool.get_session(sid)
                 res = await session.click(ref)
                 if observe_after:
                     snap = await session.observe()
+                    rendered = session.format_snapshot(snap, diff=diff_mode)
                     return self._tool_text(
                         msg_id,
-                        f"[CLICKED] {res.message}\n\n{snap.to_prompt_text()}",
+                        f"[CLICKED] {res.message}\n\n{rendered}",
                     )
                 return self._tool_text(
                     msg_id,
@@ -341,8 +392,13 @@ class VeilMcpServer:
                 sid = self._require_str(args, "session_id")
                 ref = self._require_str(args, "ref")
                 text_val = str(args.get("text", ""))
+                select_mode = bool(args.get("select", False))
                 session = await self._pool.get_session(sid)
-                res = await session.fill(ref, text_val)
+                res = (
+                    await session.select(ref, text_val)
+                    if select_mode
+                    else await session.fill(ref, text_val)
+                )
                 return self._tool_text(
                     msg_id,
                     json.dumps(
@@ -364,12 +420,21 @@ class VeilMcpServer:
                 direction = args.get("direction")
                 go_back_flag = bool(args.get("back", False))
                 wait_text = args.get("wait_for_text")
+                wait_resp_url = args.get("wait_for_response_url")
                 timeout_ms = (
                     int(args["timeout_ms"]) if args.get("timeout_ms") is not None else None
                 )
                 if go_back_flag:
                     snap = await session.go_back(timeout_ms=timeout_ms)
-                    return self._tool_text(msg_id, snap.to_prompt_text())
+                    return self._tool_text(msg_id, session.format_snapshot(snap, diff=False))
+                if wait_resp_url:
+                    resp_info = await session.wait_for_response(
+                        str(wait_resp_url), timeout_ms=timeout_ms
+                    )
+                    return self._tool_text(
+                        msg_id,
+                        json.dumps(resp_info, ensure_ascii=False),
+                    )
                 if wait_text:
                     res = await session.wait_for_text(
                         str(wait_text), timeout_ms=timeout_ms
@@ -382,7 +447,7 @@ class VeilMcpServer:
                 else:
                     return self._tool_error(
                         msg_id,
-                        "請提供 key、direction、back=true 或 wait_for_text 其中之一",
+                        "請提供 key、direction、back=true、wait_for_text 或 wait_for_response_url 其中之一",
                     )
                 return self._tool_text(
                     msg_id,
@@ -395,10 +460,16 @@ class VeilMcpServer:
             if name == "veil_get_feedback":
                 sid = self._require_str(args, "session_id")
                 note = args.get("note")
+                include_json = bool(args.get("include_json", False))
+                json_filter = args.get("json_filter")
                 session = await self._pool.get_session(sid)
                 if note is not None and str(note).strip():
                     await session.record_feedback(str(note).strip())
                 report = await session.get_feedback_report()
+                if include_json or (json_filter is not None and str(json_filter).strip()):
+                    report["captured_json"] = await session.get_captured_json(
+                        url_contains=str(json_filter).strip() if json_filter else None,
+                    )
                 return self._tool_text(msg_id, json.dumps(report, ensure_ascii=False))
 
             if name == "veil_close_session":

@@ -981,3 +981,132 @@ def test_auto_backend_resolves_cleanly_for_both_states(
     )
     assert factory_mod.resolve_effective_backend(EngineBackend.AUTO) == EngineBackend.CAMOUFOX
     assert factory_mod.resolve_effective_backend(EngineBackend.FIREFOX) == EngineBackend.FIREFOX
+
+
+def test_page_snapshot_diff_no_change_incremental_and_fallback() -> None:
+    el1 = SemanticElement(ref="@e1", role="link", name="首頁")
+    el2 = SemanticElement(ref="@e2", role="button", name="刷新報價")
+    el3 = SemanticElement(ref="@e3", role="link", name="購買")
+
+    snap_a = PageSnapshot(
+        url="https://shop.example/gpu",
+        title="報價頁",
+        elements=[el1, el2],
+        text_summary="商品 A\n價格：$19,900",
+    )
+    snap_same = PageSnapshot(
+        url="https://shop.example/gpu",
+        title="報價頁",
+        elements=[el1, el2],
+        text_summary="商品 A\n價格：$19,900",
+    )
+    no_change = snap_same.to_diff_prompt_text(snap_a)
+    assert "STATUS: NO_CHANGE" in no_change
+    assert len(no_change) < len(snap_same.to_prompt_text())
+
+    snap_drop = PageSnapshot(
+        url="https://shop.example/gpu",
+        title="報價頁",
+        elements=[el1, el2, el3],
+        text_summary="商品 A\n價格：$15,900（已補貨）",
+    )
+    diff_text = snap_drop.to_diff_prompt_text(snap_a)
+    assert "DIFF_FROM_PREVIOUS: +1 / -0 elements" in diff_text
+    assert '[@e3] link "購買"' in diff_text
+    assert "價格：$15,900（已補貨）" in diff_text
+    assert '[@e1] link "首頁"' not in diff_text
+
+    snap_other = PageSnapshot(
+        url="https://shop.example/checkout",
+        title="結帳頁",
+        elements=[el3],
+        text_summary="請確認訂單",
+    )
+    full_text = snap_other.to_diff_prompt_text(snap_a)
+    assert "INTERACTIVE_ELEMENTS:" in full_text
+    assert "DIFF_FROM_PREVIOUS" not in full_text
+
+
+@pytest.mark.asyncio
+async def test_feedback_collector_captured_json_sanitization_and_429_counter() -> None:
+    from types import SimpleNamespace
+    from veilbrowser.diagnostics.collector import FeedbackCollector
+
+    collector = FeedbackCollector(session_id="s_json", backend="firefox")
+
+    class _FakeResp:
+        def __init__(self, url: str, status: int, body: str, ctype: str = "application/json") -> None:
+            self.url = url
+            self.status = status
+            self.status_text = "Too Many Requests" if status == 429 else "OK"
+            self.headers = {"content-type": ctype}
+            self.request = SimpleNamespace(method="GET", resource_type="fetch")
+            self._body = body
+
+        async def text(self) -> str:
+            return self._body
+
+    collector._on_response(
+        _FakeResp(
+            "https://shop.example/api/price?key=secret_key_val",
+            200,
+            '{"item":"GPU","price":18990,"token":"abc123"}',
+        )
+    )
+    collector._on_response(
+        _FakeResp(
+            "https://shop.example/api/stock",
+            429,
+            '{"error":"rate_limited"}',
+        )
+    )
+    await collector.flush()
+
+    captured = collector.get_captured_json(url_contains="/api/price")
+    assert len(captured) == 1
+    assert "18990" in captured[0]["body_excerpt"]
+    assert "abc123" not in captured[0]["body_excerpt"]
+    assert "secret_key_val" not in captured[0]["url"]
+    assert collector.rate_limit_count == 1
+    assert collector.last_rate_limit_url is not None
+    assert "/api/stock" in collector.last_rate_limit_url
+
+
+def test_camoucat_dual_package_support_prefers_camoucat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    from types import SimpleNamespace
+    import veilbrowser.engines.camoufox_engine as cfx_mod
+
+    fake_exe = tmp_path / "camoucat.exe"
+    fake_exe.write_text("bin", encoding="utf-8")
+
+    fake_modules = {
+        "camoucat.pkgman": SimpleNamespace(
+            camoucat_path=lambda download_if_missing=True: tmp_path,
+            launch_path=lambda d: str(fake_exe),
+        ),
+        "camoucat.addons": SimpleNamespace(DefaultAddons=SimpleNamespace(UBO="UBO")),
+        "camoucat.async_api": SimpleNamespace(AsyncCamoucat="FAKE_CAMOUCAT_CLS"),
+        "camoucat.utils": SimpleNamespace(launch_options=lambda **kw: kw),
+    }
+
+    real_import = importlib.import_module
+
+    def _fake_import(name: str, package: str | None = None) -> object:
+        if name in fake_modules:
+            return fake_modules[name]
+        return real_import(name, package)
+
+    monkeypatch.setattr(cfx_mod.importlib, "import_module", _fake_import)
+
+    status = cfx_mod.check_camoufox_status()
+    assert status["package_name"] == "camoucat"
+    assert status["package_installed"] is True
+    assert status["binary_ready"] is True
+
+    cls, addons, opts = cfx_mod._import_camoufox_symbols()
+    assert cls == "FAKE_CAMOUCAT_CLS"
+    assert addons.UBO == "UBO"
+    assert callable(opts)

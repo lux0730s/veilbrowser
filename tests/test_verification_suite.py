@@ -475,3 +475,191 @@ async def test_persistent_profile_remembers_state_and_isolates_across_profiles(
             snap3 = await s3.goto(tracking_server.base_url, wait_until="load")
             assert "returning=false" in snap3.text_summary
             assert "prevLocal=NONE" in snap3.text_summary
+
+
+@pytest.mark.asyncio
+async def test_phase_a_smart_article_diff_select_and_new_tab_tracking() -> None:
+    """實機 Firefox 驗收 Phase A：<article> 過濾導覽列、同頁 Diff/NO_CHANGE、<select> 選單、target=_blank 新分頁自動切換。"""
+    page_main = """<!DOCTYPE html>
+<html lang="zh-TW">
+<head><meta charset="utf-8"><title>報價監控站</title></head>
+<body>
+  <nav>
+    <a href="#n1">頂部導覽選單一</a>
+    <a href="#n2">頂部導覽選單二</a>
+    <a href="#n3">頂部導覽選單三</a>
+  </nav>
+  <article>
+    <h1>核心報價文章標題</h1>
+    <p>這是一段長度超過一百二十個字元的真實文章正文內容，用來驗證語意快照器會優先鎖定 article 標籤，自動略過頂部多餘的導覽列文字與雜訊，大幅減少餵給 AI 模型的無效 Token 消耗，同時維持高精準度與完整重點擷取能力。</p>
+    <p id="price">目前報價：$25,000</p>
+    <label for="plan">方案選擇</label>
+    <select id="plan" aria-label="方案選擇" onchange="document.getElementById('chosen').textContent='已選：'+this.value">
+      <option value="basic">標準版</option>
+      <option value="vip">VIP 方案</option>
+    </select>
+    <div id="chosen">已選：basic</div>
+    <button type="button" onclick="document.getElementById('price').textContent='目前報價：$19,999（特價）'">刷新特價</button>
+    <a href="/tab2" target="_blank" rel="noopener">開新分頁看詳情</a>
+  </article>
+</body>
+</html>""".encode("utf-8")
+
+    page_tab2 = """<!DOCTYPE html>
+<html lang="zh-TW">
+<head><meta charset="utf-8"><title>詳情新分頁</title></head>
+<body><h1>歡迎來到新分頁詳情</h1><p>新分頁追蹤成功</p></body>
+</html>""".encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            body = page_tab2 if self.path.startswith("/tab2") else page_main
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base_url = f"http://127.0.0.1:{port}"
+
+    cfg = VeilConfig(
+        engine=EngineConfig(backend=EngineBackend.FIREFOX, headless=True),
+        privacy=PrivacyConfig(bandwidth_saver=False),
+    )
+    try:
+        async with VeilBrowserClient(cfg) as client:
+            async with client.new_fresh_session() as session:
+                snap1 = await session.goto(base_url, wait_until="load")
+                # 1. 驗證優先抽取 <article> 濾掉 <nav>
+                assert snap1.content_source == "article"
+                assert "核心報價文章標題" in snap1.text_summary
+                assert "頂部導覽選單一" not in snap1.text_summary
+
+                # 2. 驗證未變動重拍 -> NO_CHANGE
+                snap_unchanged = await session.observe()
+                diff_idle = session.format_snapshot(snap_unchanged, diff=True)
+                assert "STATUS: NO_CHANGE" in diff_idle
+
+                # 3. 驗證原生 <select> 下拉選單選取
+                select_el = next(e for e in snap1.elements if e.role == "combobox")
+                sel_res = await session.select(select_el.ref, "VIP 方案")
+                assert sel_res.ok is True
+                snap_after_sel = await session.observe()
+                assert "已選：vip" in snap_after_sel.text_summary
+
+                # 4. 驗證按鈕更新報價後，diff 模式僅顯示新價格
+                btn_el = next(
+                    e for e in snap_after_sel.elements if e.role == "button" and "刷新特價" in e.name
+                )
+                await session.click(btn_el.ref)
+                snap_after_price = await session.observe()
+                diff_price = session.format_snapshot(snap_after_price, diff=True)
+                assert "目前報價：$19,999（特價）" in diff_price
+
+                # 5. 驗證點擊 target=_blank 自動跟隨切換至新分頁，且能切回舊分頁
+                link_el = next(
+                    e for e in snap_after_price.elements if e.role == "link" and "開新分頁看詳情" in e.name
+                )
+                click_tab = await session.click(link_el.ref)
+                assert "已自動切換至新分頁" in click_tab.message
+                tabs = session.list_tabs()
+                assert len(tabs) == 2
+                assert tabs[1]["active"] is True
+                snap_tab2 = await session.observe()
+                assert "新分頁追蹤成功" in snap_tab2.text_summary
+
+                snap_back_tab0 = await session.switch_tab(0)
+                assert "核心報價文章標題" in snap_back_tab0.text_summary
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_phase_b_json_capture_wait_for_response_and_429_alert() -> None:
+    """實機 Firefox 驗收 Phase B：背景 JSON API 旁路擷取、wait_for_response 與 HTTP 429 限流紅燈。"""
+    import asyncio
+
+    page_html = """<!DOCTYPE html>
+<html lang="zh-TW">
+<head><meta charset="utf-8"><title>API 報價站</title></head>
+<body>
+  <h1>即時報價測試</h1>
+  <button type="button" onclick="fetch('/api/price?token=leakme').then(r => r.json()).then(d => { document.getElementById('out').textContent = d.price; })">查報價</button>
+  <button type="button" onclick="fetch('/api/limited')">觸發限流</button>
+  <div id="out">待查</div>
+</body>
+</html>""".encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path.startswith("/api/price"):
+                body = b'{"item":"RTX-5090","price":69900,"token":"supersecret"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+            elif self.path.startswith("/api/limited"):
+                body = b'{"error":"too_many_requests"}'
+                self.send_response(429)
+                self.send_header("Content-Type", "application/json")
+            else:
+                body = page_html
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = HTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    base_url = f"http://127.0.0.1:{port}"
+
+    cfg = VeilConfig(
+        engine=EngineConfig(backend=EngineBackend.FIREFOX, headless=True),
+        privacy=PrivacyConfig(bandwidth_saver=False),
+    )
+    try:
+        async with VeilBrowserClient(cfg) as client:
+            async with client.new_fresh_session() as session:
+                snap = await session.goto(base_url, wait_until="load")
+                btn_price = next(e for e in snap.elements if "查報價" in e.name)
+                btn_429 = next(e for e in snap.elements if "觸發限流" in e.name)
+
+                # 1. 同時發動點擊與 wait_for_response，驗證毫秒級抓到背景 API 回應且自動去敏
+                wait_task = asyncio.create_task(
+                    session.wait_for_response("/api/price", timeout_ms=5000)
+                )
+                await asyncio.sleep(0.05)
+                await session.click(btn_price.ref)
+                resp_info = await wait_task
+                assert resp_info["ok"] is True
+                assert resp_info["status"] == 200
+                assert "69900" in resp_info["body_excerpt"]
+                assert "supersecret" not in resp_info["body_excerpt"]
+                assert "leakme" not in resp_info["url"]
+
+                # 2. 驗證旁路 JSON 環狀快取可事後過濾查詢
+                captured = await session.get_captured_json(url_contains="/api/price")
+                assert len(captured) >= 1
+                assert "RTX-5090" in captured[-1]["body_excerpt"]
+
+                # 3. 觸發 HTTP 429 並驗證快照頂部亮起 RATE_LIMITED 紅燈
+                await session.click(btn_429.ref)
+                await asyncio.sleep(0.2)
+                snap2 = await session.observe()
+                formatted = session.format_snapshot(snap2, diff=False)
+                assert "[ALERT: RATE_LIMITED HTTP 429" in formatted
+    finally:
+        srv.shutdown()
+        srv.server_close()

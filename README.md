@@ -38,7 +38,7 @@ pip install -e ".[camoufox]"
 python -m camoufox fetch
 ```
 
-> **Camoufox download notes**: `camoufox fetch` downloads a ~1.3 GB upstream browser archive from GitHub into the system temp directory before unpacking (on Linux VMs with a small `/tmp`, set `TMPDIR=/path/with/space` first; if you hit GitHub API 403 rate limits, set `GITHUB_TOKEN`). Newer upstream releases (`0.5.11+`) display a deprecation notice renaming Camoufox to Camoucat. If only the Python package is installed without the binary yet, `backend: "auto"` (and `fallback_to_standard: true`) continues using Playwright Firefox cleanly — run `veilbrowser doctor` to see `effective_backend`, `camoufox_package_installed`, and `camoufox_binary_ready`.
+> **Camoufox / Camoucat download notes**: `camoufox fetch` downloads a ~1.3 GB upstream browser archive from GitHub into the system temp directory before unpacking (on Linux VMs with a small `/tmp`, set `TMPDIR=/path/with/space` first; if you hit GitHub API 403 rate limits, set `GITHUB_TOKEN`). Newer upstream releases (`0.5.11+`) are transitioning to the `camoucat` package name; VeilBrowser's adapter supports both `camoucat` (preferred when installed) and legacy `camoufox`. If only the Python package is installed without the binary yet, `backend: "auto"` (and `fallback_to_standard: true`) continues using Playwright Firefox cleanly — run `veilbrowser doctor` to see `effective_backend`, `camoufox_package_installed`, and `camoufox_binary_ready`.
 
 > **Corporate MITM proxies / custom CAs**: TLS errors are enforced by default. In networks with a corporate SSL-inspection proxy or local self-signed certs, pass `--ignore-https-errors` (or set `engine.ignore_https_errors: true` in `config/default.yaml`).
 
@@ -110,7 +110,18 @@ Start the stdio JSON-RPC 2.0 server:
 veilbrowser mcp --max-sessions 5 --idle-timeout 300
 ```
 
-See [docs/mcp.md](docs/mcp.md) for client configuration examples (Claude Desktop, Cursor, generic stdio clients) and the 9 exposed tools.
+See [docs/mcp.md](docs/mcp.md) for client configuration examples (Claude Desktop, Cursor, generic stdio clients) and the 9 exposed tools (including `diff=true` incremental snapshots, `list_tabs`/`tab_index`, native `<select>` via `select=true`, `wait_for_response_url`, background JSON API capture, and HTTP 429 rate-limit banners).
+
+## Snapshot compression benchmark
+
+Measured with generic heuristics (no site-specific rules) across 4 distinct layouts: `<article>` / `<main>` priority extraction with safe `<body>` fallback for legacy table layouts, plus same-page `diff=true` re-observation:
+
+| Site archetype | Extracted container | Raw HTML | Full snapshot (saved) | Same-page `diff=true` |
+| :--- | :--- | ---: | ---: | ---: |
+| Legacy table forum (Hacker News) | `body` (fallback) | 32,453 chars | 7,599 chars (**76.6%**) | 118 chars (`NO_CHANGE`) |
+| Encyclopedia (Wikipedia) | `main` | 861,008 chars | 8,972 chars (**99.0%**) | 153 chars (`NO_CHANGE`) |
+| Package index (PyPI) | `main` | 384,571 chars | 6,330 chars (**98.4%**) | 130 chars (`NO_CHANGE`) |
+| Modern SPA repo (GitHub) | `article` | 309,881 chars | 9,141 chars (**97.0%**) | 312 chars (`NO_CHANGE`) |
 
 ## Project layout
 
