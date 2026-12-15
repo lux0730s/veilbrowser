@@ -44,6 +44,72 @@ def _unescape_aria_name(raw: str) -> str:
     return raw.replace('\\"', '"').replace("\\\\", "\\").strip()
 
 
+_FORM_CONTROL_ROLES = frozenset(
+    {
+        "textbox",
+        "searchbox",
+        "combobox",
+        "spinbutton",
+        "checkbox",
+        "radio",
+        "switch",
+    }
+)
+
+_LABEL_CONTEXT_ROLES = frozenset(
+    {
+        "text",
+        "paragraph",
+        "heading",
+        "generic",
+        "strong",
+        "emphasis",
+        "term",
+        "caption",
+        "label",
+    }
+)
+
+
+def _extract_nearby_label_hint(raw_lines: List[str], current_idx: int) -> Optional[str]:
+    """為無 accessible name 的表單元件往前回溯鄰近純文字標籤（零 DOM 污染、通用無特化）。"""
+    checked = 0
+    for back_idx in range(current_idx - 1, max(-1, current_idx - 6), -1):
+        prev_line = raw_lines[back_idx]
+        if not prev_line.strip():
+            continue
+        checked += 1
+        if checked > 4:
+            break
+        m = _ARIA_LINE_RE.match(prev_line)
+        if not m:
+            continue
+        prev_role = m.group("role").lower()
+        if prev_role in INTERACTIVE_ROLES:
+            # 碰到前一個互動元件就停止，絕不誤借別人的標籤
+            break
+        if prev_role not in _LABEL_CONTEXT_ROLES:
+            continue
+
+        raw_label = (m.group("name") or "").strip()
+        if not raw_label:
+            tail = (m.group("tail") or "").strip()
+            if tail and not tail.startswith("/"):
+                raw_label = tail.strip('"').strip("'")
+
+        if not raw_label:
+            # 純容器節點（例如 `- generic:`），繼續往上一行找
+            continue
+
+        cleaned = _unescape_aria_name(raw_label)
+        if 1 <= len(cleaned) <= 64:
+            escaped = cleaned.replace('"', "'")
+            return f'near="{escaped}"'
+        # 超過 64 字屬於長說明段落，非欄位標籤，停止回溯
+        break
+    return None
+
+
 def _shorten_url_hint(raw_url: str) -> Optional[str]:
     """為無名連結萃取去參數之精簡網址線索，避免洩漏 query token。"""
     cleaned = raw_url.strip().strip('"').strip("'")
@@ -106,6 +172,10 @@ def parse_aria_snapshot_yaml(
                 if stripped_sub.startswith("- /url:"):
                     hint = _shorten_url_hint(stripped_sub[len("- /url:") :])
                     break
+        elif not name and role in _FORM_CONTROL_ROLES:
+            # 針對未綁定 <label for=...> 的表單輸入框／選單，回溯鄰近文字補上 near="..." 提示
+            # 同時保持 element.name="" 以確保底層仍以 get_by_role(role).nth(occurrence) 精準定位
+            hint = _extract_nearby_label_hint(raw_lines, idx)
 
         checked: bool | None = None
         if "[checked]" in attrs:

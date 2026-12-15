@@ -1110,3 +1110,33 @@ def test_camoucat_dual_package_support_prefers_camoucat(
     assert cls == "FAKE_CAMOUCAT_CLS"
     assert addons.UBO == "UBO"
     assert callable(opts)
+
+
+def test_parse_aria_snapshot_infers_nearby_label_hints_for_unlabeled_inputs() -> None:
+    aria_yaml = """
+- text: This is a very long instruction paragraph exceeding sixty-four characters so it must never be mistaken for a form field label.
+- textbox
+- button "Start"
+- textbox
+- text: First Name
+- textbox
+- generic:
+  - text: Email
+- textbox
+- heading "Phone Number"
+- combobox
+"""
+    elements, _ = parse_aria_snapshot_yaml(aria_yaml)
+    by_ref = {el.ref: el for el in elements}
+    assert by_ref["@e1"].role == "textbox"
+    assert by_ref["@e1"].name == ""
+    assert by_ref["@e1"].hint is None
+    assert by_ref["@e3"].role == "textbox"
+    assert by_ref["@e3"].hint is None
+    assert by_ref["@e4"].name == ""
+    assert by_ref["@e4"].hint == 'near="First Name"'
+    assert by_ref["@e4"].to_compact_line() == '[@e4] textbox (near="First Name")'
+    assert by_ref["@e5"].name == ""
+    assert by_ref["@e5"].hint == 'near="Email"'
+    assert by_ref["@e6"].role == "combobox"
+    assert by_ref["@e6"].hint == 'near="Phone Number"'
